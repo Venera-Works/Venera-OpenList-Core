@@ -29,9 +29,11 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	openlistnet "github.com/OpenListTeam/OpenList/v4/internal/net"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/internal/stream"
 	"github.com/OpenListTeam/OpenList/v4/pkg/http_range"
+	"github.com/OpenListTeam/OpenList/v4/pkg/singleflight"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	log "github.com/sirupsen/logrus"
 	"gorm.io/gorm"
@@ -88,6 +90,8 @@ type core struct {
 	tasks          map[string]*taskState
 	pendingCancels map[string]struct{}
 	active         sync.WaitGroup
+	accountLocks   sync.Map
+	accountLoads   singleflight.Group[driver.Driver]
 }
 
 var instance = &core{tasks: map[string]*taskState{}, pendingCancels: map[string]struct{}{}}
@@ -218,13 +222,7 @@ func (c *core) initialize(dataDir, proxy string) (any, error) {
 	}
 	if c.initialized {
 		if c.dataDir == dataDir {
-			if conf.Conf.ProxyAddress != strings.TrimSpace(proxy) {
-				if base.HttpClient != nil {
-					base.HttpClient.CloseIdleConnections()
-				}
-				conf.Conf.ProxyAddress = strings.TrimSpace(proxy)
-				base.InitClient()
-			}
+			openlistnet.SetEmbeddedProxy(proxy)
 			return map[string]any{"ready": true}, nil
 		}
 		return nil, fmt.Errorf("OpenList core is already initialized for another data directory")
@@ -234,7 +232,7 @@ func (c *core) initialize(dataDir, proxy string) (any, error) {
 	}
 	conf.Conf = conf.DefaultConfig(dataDir)
 	conf.Embedded = true
-	conf.Conf.ProxyAddress = strings.TrimSpace(proxy)
+	openlistnet.SetEmbeddedProxy(proxy)
 	conf.Conf.Log.Enable = false
 	log.SetOutput(io.Discard)
 	database, err := gorm.Open(openSQLite(path.Join(dataDir, "openlist.db")), &gorm.Config{
@@ -251,18 +249,7 @@ func (c *core) initialize(dataDir, proxy string) (any, error) {
 		return nil, fmt.Errorf("initialize embedded database: %w", err)
 	}
 	base.InitClient()
-	storages, err := db.GetEnabledStorages()
-	if err != nil {
-		db.Close()
-		return nil, err
-	}
-	for _, storage := range storages {
-		if strings.HasPrefix(storage.Remark, accountPrefix) {
-			if _, ok := allowedDrivers[storage.Driver]; ok {
-				_ = op.LoadStorage(context.Background(), storage)
-			}
-		}
-	}
+	// 账号驱动可能要联网刷新授权，由实际使用该账号的请求负责挂载。
 	c.dataDir, c.initialized = dataDir, true
 	return map[string]any{"ready": true, "drivers": []string{"BaiduNetdisk", "Quark", "115 Open", "123 Open", "Onedrive", "GoogleDrive"}}, nil
 }
@@ -294,6 +281,7 @@ func (c *core) close() error {
 		base.NoRedirectClient.GetClient().CloseIdleConnections()
 	}
 	db.Close()
+	c.accountLocks.Clear()
 	c.initialized, c.closing, c.dataDir = false, false, ""
 	return nil
 }
@@ -382,6 +370,8 @@ func (c *core) saveAccount(id, driverName, name string, addition json.RawMessage
 	if err != nil {
 		return nil, err
 	}
+	unlock := c.lockAccount(id)
+	defer unlock()
 	if old, findErr := c.findAccount(id); findErr == nil {
 		replacingQuarkOpen := old.Driver == "QuarkOpen" && driverName == "Quark"
 		if old.Driver != driverName && !replacingQuarkOpen {
@@ -390,7 +380,8 @@ func (c *core) saveAccount(id, driverName, name string, addition json.RawMessage
 		c.cancelTasks(id, false)
 		c.waitTasks(id)
 		old.Remark, old.Addition, old.Disabled = accountRemark(id, name), normalized, false
-		if replacingQuarkOpen {
+		_, mountErr := op.GetStorageByMountPath(old.MountPath)
+		if replacingQuarkOpen || mountErr != nil {
 			old.Driver = driverName
 			if err := db.UpdateStorage(old); err != nil {
 				return nil, err
@@ -443,20 +434,51 @@ func (c *core) deleteAccount(id string) error {
 	if !c.ready() {
 		return fmt.Errorf("OpenList core is not initialized")
 	}
+	unlock := c.lockAccount(id)
+	defer unlock()
 	c.cancelTasks(id, false)
 	c.waitTasks(id)
 	storage, err := c.findAccount(id)
 	if err != nil {
 		return err
 	}
+	if _, err := op.GetStorageByMountPath(storage.MountPath); err != nil {
+		return db.DeleteStorageById(storage.ID)
+	}
 	return op.DeleteStorageById(context.Background(), storage.ID)
 }
+
+func (c *core) lockAccount(id string) func() {
+	value, _ := c.accountLocks.LoadOrStore(id, &sync.Mutex{})
+	lock := value.(*sync.Mutex)
+	lock.Lock()
+	return lock.Unlock
+}
+
 func (c *core) storage(id string) (driver.Driver, error) {
-	storage, err := c.findAccount(id)
-	if err != nil {
-		return nil, err
-	}
-	return op.GetStorageByMountPath(storage.MountPath)
+	mounted, err, _ := c.accountLoads.Do(id, func() (driver.Driver, error) {
+		unlock := c.lockAccount(id)
+		defer unlock()
+		storage, err := c.findAccount(id)
+		if err != nil {
+			return nil, err
+		}
+		if storage.Disabled {
+			return nil, fmt.Errorf("account is disabled")
+		}
+		if _, ok := allowedDrivers[storage.Driver]; !ok {
+			return nil, fmt.Errorf("unsupported driver")
+		}
+		loaded, err := op.GetStorageByMountPath(storage.MountPath)
+		if err == nil && loaded.GetStorage().Status == op.WORK {
+			return loaded, nil
+		}
+		if err := op.LoadStorage(context.Background(), *storage); err != nil {
+			return nil, err
+		}
+		return op.GetStorageByMountPath(storage.MountPath)
+	})
+	return mounted, err
 }
 func remotePath(value string) string {
 	if value == "" {

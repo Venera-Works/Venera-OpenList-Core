@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,6 +40,194 @@ func (d *cachedLinkDriver) Link(context.Context, model.Obj, model.LinkArgs) (*mo
 	d.links++
 	expiration := time.Minute
 	return &model.Link{URL: fmt.Sprintf("https://files.example/book.cbz?v=%d", d.links), Expiration: &expiration}, nil
+}
+
+type startupDriver struct {
+	*cachedLinkDriver
+	initialize func(*model.Storage) error
+}
+
+func (d *startupDriver) Init(context.Context) error {
+	return d.initialize(d.GetStorage())
+}
+
+func coreWithStoredAccounts(t *testing.T, initialize func(*model.Storage) error, ids ...string) (*core, string) {
+	t.Helper()
+	directory := t.TempDir()
+	c := &core{}
+	if _, err := c.initialize(directory, ""); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := c.close(); err != nil {
+			t.Error(err)
+		}
+	})
+	for _, id := range ids {
+		storage := model.Storage{
+			MountPath: accountMount(id),
+			Driver:    "Quark",
+			Remark:    accountRemark(id, id),
+			Addition:  `{"cookie":"test-cookie","root_folder_id":"0"}`,
+		}
+		if err := db.CreateStorage(&storage); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := c.close(); err != nil {
+		t.Fatal(err)
+	}
+	constructor, err := op.GetDriver("Quark")
+	if err != nil {
+		t.Fatal(err)
+	}
+	op.RegisterDriver(func() driver.Driver {
+		return &startupDriver{&cachedLinkDriver{Driver: constructor()}, initialize}
+	})
+	t.Cleanup(func() { op.RegisterDriver(constructor) })
+	return c, directory
+}
+
+func listStoredAccount(c *core, id string) error {
+	_, err := c.fileOperation("list", json.RawMessage(fmt.Sprintf(`{"accountId":%q,"path":"/"}`, id)))
+	return err
+}
+
+func TestLazyMountIsolatesAccounts(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	releaseSlowMount := sync.OnceFunc(func() { close(release) })
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	defer releaseSlowMount()
+
+	var slowMounts atomic.Int32
+	blockSlowMount := false
+	c, directory := coreWithStoredAccounts(t, func(storage *model.Storage) error {
+		if accountID(*storage) == "slow" && slowMounts.Add(1) == 1 && blockSlowMount {
+			close(started)
+			<-release
+		}
+		return nil
+	}, "slow", "available")
+	if _, err := c.initialize(directory, ""); err != nil {
+		t.Fatal(err)
+	}
+	if slowMounts.Load() != 0 || len(op.GetAllStorages()) != 0 {
+		t.Fatal("initialize mounted saved accounts")
+	}
+	blockSlowMount = true
+
+	list := func(id string) <-chan error {
+		done := make(chan error, 1)
+		workers.Go(func() { done <- listStoredAccount(c, id) })
+		return done
+	}
+	wait := func(name string, done <-chan error) {
+		t.Helper()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s did not finish", name)
+		}
+	}
+	first := list("slow")
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first read did not start mounting its account")
+	}
+	second := list("slow")
+	wait("read of another account while the slow mount is blocked", list("available"))
+	releaseSlowMount()
+	wait("first read", first)
+	wait("second read", second)
+	if attempts := slowMounts.Load(); attempts != 1 {
+		t.Fatalf("concurrent reads mounted the same account %d times", attempts)
+	}
+}
+
+func TestFailedMountRetriesWithUpdatedProxy(t *testing.T) {
+	direct := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(direct.Close)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.String() != direct.URL+"/probe" {
+			t.Errorf("unexpected proxy request: %s", r.URL)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(proxy.Close)
+
+	var client *resty.Client
+	attempts := 0
+	c, directory := coreWithStoredAccounts(t, func(_ *model.Storage) error {
+		attempts++
+		if client == nil {
+			client = base.RestyClient
+		}
+		response, err := client.R().Get(direct.URL + "/probe")
+		if err != nil {
+			return err
+		}
+		if response.StatusCode() != http.StatusOK {
+			return fmt.Errorf("mount probe returned HTTP %d", response.StatusCode())
+		}
+		return nil
+	}, "retry")
+	if _, err := c.initialize(directory, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := listStoredAccount(c, "retry"); err == nil {
+		t.Fatal("read succeeded while the account mount failed")
+	}
+	if _, err := c.initialize(directory, proxy.URL); err != nil {
+		t.Fatal(err)
+	}
+	if err := listStoredAccount(c, "retry"); err != nil {
+		t.Fatalf("retry with updated proxy: %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("expected one failed mount and one retry, got %d attempts", attempts)
+	}
+}
+
+func TestEditAndDeleteAccountsBeforeFirstMount(t *testing.T) {
+	c, directory := coreWithStoredAccounts(t, func(_ *model.Storage) error { return nil }, "edit", "delete")
+	if _, err := c.initialize(directory, ""); err != nil {
+		t.Fatal(err)
+	}
+	if len(op.GetAllStorages()) != 0 {
+		t.Fatal("fixture accounts were already mounted")
+	}
+	before, err := c.findAccount("edit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.saveAccount("edit", "Quark", "Renamed", json.RawMessage(`{"cookie":"updated-cookie"}`)); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.deleteAccount("delete"); err != nil {
+		t.Fatal(err)
+	}
+	accounts, err := c.allAccounts()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(accounts) != 1 || accounts[0].ID != before.ID || accountName(accounts[0]) != "Renamed" {
+		t.Fatalf("editing and deleting did not preserve the updated account: %+v", accounts)
+	}
+	var addition map[string]any
+	if err := json.Unmarshal([]byte(accounts[0].Addition), &addition); err != nil {
+		t.Fatal(err)
+	}
+	if addition["cookie"] != "updated-cookie" {
+		t.Fatal("edited credentials were not persisted")
+	}
 }
 
 func TestEmbeddedLinkReusesCacheAndRefreshesExplicitly(t *testing.T) {

@@ -5,6 +5,8 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/url"
+	"strings"
+	"sync/atomic"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
@@ -84,28 +86,49 @@ func (r *limitedReadCloser) Close() error {
 	return err
 }
 
+var embeddedProxy atomic.Pointer[url.URL]
+
+// SetEmbeddedProxy 让已有客户端在建立下一条连接时读取当前代理。
+func SetEmbeddedProxy(address string) {
+	address = strings.TrimSpace(address)
+	if address == "" {
+		embeddedProxy.Store(nil)
+		return
+	}
+	proxy, _ := url.Parse(address)
+	embeddedProxy.Store(proxy)
+}
+
+func proxyForEmbeddedRequest(_ *http.Request) (*url.URL, error) {
+	return embeddedProxy.Load(), nil
+}
+
 // SetProxyIfConfigured sets proxy for HTTP Transport if configured
 func SetProxyIfConfigured(transport *http.Transport) {
+	if conf.Embedded {
+		transport.Proxy = proxyForEmbeddedRequest
+		return
+	}
 	// If proxy address is configured, override environment variable settings
 	if conf.Conf.ProxyAddress != "" {
 		if proxyURL, err := url.Parse(conf.Conf.ProxyAddress); err == nil {
 			transport.Proxy = http.ProxyURL(proxyURL)
 		}
 	}
-	if conf.Embedded && conf.Conf.ProxyAddress == "" {
-		transport.Proxy = nil
-	}
 }
 
 // SetRestyProxyIfConfigured sets proxy for Resty client if configured
 func SetRestyProxyIfConfigured(client *resty.Client) {
+	if conf.Embedded {
+		if transport, err := client.Transport(); err == nil {
+			transport.Proxy = proxyForEmbeddedRequest
+		}
+		return
+	}
 	// If proxy address is configured, override environment variable settings
 	if conf.Conf.ProxyAddress != "" {
 		if proxyURL, err := url.Parse(conf.Conf.ProxyAddress); err == nil {
 			client.SetProxy(proxyURL.String())
 		}
-	}
-	if conf.Embedded && conf.Conf.ProxyAddress == "" {
-		client.RemoveProxy()
 	}
 }
