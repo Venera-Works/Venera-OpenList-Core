@@ -14,6 +14,7 @@ import (
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
+	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/stream"
 	"github.com/OpenListTeam/OpenList/v4/pkg/errgroup"
@@ -23,9 +24,9 @@ import (
 )
 
 // 创建文件 V2
-func (d *Open123) create(parentFileID int64, filename string, etag string, size int64, duplicate int, containDir bool) (*UploadCreateResp, error) {
+func (d *Open123) create(ctx context.Context, parentFileID int64, filename string, etag string, size int64, duplicate int, containDir bool) (*UploadCreateResp, error) {
 	var resp UploadCreateResp
-	_, err := d.Request(UploadCreate, http.MethodPost, func(req *resty.Request) {
+	_, err := d.request(ctx, UploadCreate, http.MethodPost, func(req *resty.Request) {
 		req.SetBody(base.Json{
 			"parentFileId": parentFileID,
 			"filename":     filename,
@@ -55,7 +56,7 @@ func (d *Open123) Upload(ctx context.Context, file model.FileStreamer, createRes
 	uploadNums := (size + chunkSize - 1) / chunkSize
 	thread := min(int(uploadNums), d.UploadThread)
 	threadG, uploadCtx := errgroup.NewOrderedGroupWithContext(ctx, thread,
-		retry.Attempts(3),
+		retry.Attempts(3), retry.LastErrorOnly(true), retry.RetryIf(func(err error) bool { return errs.AuthCode(err) == "" && !errs.IsNotFoundError(err) }),
 		retry.Delay(time.Second),
 		retry.DelayType(retry.BackOffDelay))
 
@@ -116,9 +117,20 @@ func (d *Open123) Upload(ctx context.Context, file model.FileStreamer, createRes
 				head := bytes.NewReader(b.Bytes()[:headSize])
 				tail := bytes.NewReader(b.Bytes()[headSize:])
 				rateLimitedRd = driver.NewLimitedUploadStream(ctx, io.MultiReader(head, reader, tail))
-				token, err := d.getAccessToken("")
-				if err != nil {
-					return err
+				token, gen, valid := d.snapshot()
+				if !valid {
+					if err = d.refresh(ctx, gen); err != nil {
+						return err
+					}
+					token, gen, _ = d.snapshot()
+				}
+				denied := func() error {
+					if valid {
+						if err := d.refresh(ctx, gen); err != nil {
+							return err
+						}
+					}
+					return errs.Unauthorized
 				}
 				// 创建请求并设置header
 				req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadDomain+"/upload/v2/file/slice", rateLimitedRd)
@@ -136,6 +148,12 @@ func (d *Open123) Upload(ctx context.Context, file model.FileStreamer, createRes
 					return err
 				}
 				defer res.Body.Close()
+				if failure := errs.ResourceStatus(res.StatusCode, res.Header); failure != nil {
+					return failure
+				}
+				if res.StatusCode == 401 {
+					return denied()
+				}
 				if res.StatusCode != 200 {
 					return fmt.Errorf("slice %d upload failed, status code: %d", partNumber, res.StatusCode)
 				}
@@ -148,6 +166,12 @@ func (d *Open123) Upload(ctx context.Context, file model.FileStreamer, createRes
 				err = json.Unmarshal(b.Bytes(), &resp)
 				if err != nil {
 					return err
+				}
+				if errs.ResourceLimit(resp.Code, resp.Message) {
+					return &errs.RateLimitError{RetryAfter: errs.SafeRetryAfter(res.Header.Get("Retry-After"))}
+				}
+				if resp.Code == 401 {
+					return denied()
 				}
 				if resp.Code != 0 {
 					return fmt.Errorf("slice %d upload failed: %s", partNumber, resp.Message)
@@ -171,9 +195,9 @@ func (d *Open123) Upload(ctx context.Context, file model.FileStreamer, createRes
 }
 
 // 上传完毕
-func (d *Open123) complete(preuploadID string) (*UploadCompleteResp, error) {
+func (d *Open123) complete(ctx context.Context, preuploadID string) (*UploadCompleteResp, error) {
 	var resp UploadCompleteResp
-	_, err := d.Request(UploadComplete, http.MethodPost, func(req *resty.Request) {
+	_, err := d.request(ctx, UploadComplete, http.MethodPost, func(req *resty.Request) {
 		req.SetBody(base.Json{
 			"preuploadID": preuploadID,
 		})
@@ -185,9 +209,9 @@ func (d *Open123) complete(preuploadID string) (*UploadCompleteResp, error) {
 }
 
 // SHA1 秒传
-func (d *Open123) sha1Reuse(parentFileID int64, filename string, sha1Hash string, size int64, duplicate int) (*SHA1ReuseResp, error) {
+func (d *Open123) sha1Reuse(ctx context.Context, parentFileID int64, filename string, sha1Hash string, size int64, duplicate int) (*SHA1ReuseResp, error) {
 	var resp SHA1ReuseResp
-	_, err := d.Request(UploadSHA1Reuse, http.MethodPost, func(req *resty.Request) {
+	_, err := d.request(ctx, UploadSHA1Reuse, http.MethodPost, func(req *resty.Request) {
 		req.SetBody(base.Json{
 			"parentFileID": parentFileID,
 			"filename":     filename,

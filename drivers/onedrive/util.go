@@ -2,7 +2,6 @@ package onedrive
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,7 +12,6 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
-	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	streamPkg "github.com/OpenListTeam/OpenList/v4/internal/stream"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/avast/retry-go"
@@ -62,106 +60,77 @@ func (d *Onedrive) GetMetaUrl(auth bool, path string) string {
 }
 
 func (d *Onedrive) refreshToken() error {
-	var err error
-	for i := 0; i < 3; i++ {
-		err = d._refreshToken()
-		if err == nil {
-			break
-		}
-	}
-	return err
+	_, gen := d.auth.Token(&d.AccessToken)
+	return d.refresh(gen)
 }
-
-func (d *Onedrive) _refreshToken() error {
-	// 使用在线API刷新Token，无需ClientID和ClientSecret
-	if d.UseOnlineAPI && len(d.APIAddress) > 0 {
-		u := d.APIAddress
-		var resp struct {
-			RefreshToken string `json:"refresh_token"`
-			AccessToken  string `json:"access_token"`
-			ErrorMessage string `json:"text"`
-		}
-		_, err := base.RestyClient.R().
-			SetResult(&resp).
-			SetQueryParams(map[string]string{
-				"refresh_ui": d.RefreshToken,
-				"server_use": "true",
-				"driver_txt": "onedrive_pr",
-			}).
-			Get(u)
-		if err != nil {
-			return err
-		}
-		if resp.RefreshToken == "" || resp.AccessToken == "" {
-			if resp.ErrorMessage != "" {
-				return fmt.Errorf("failed to refresh token: %s", resp.ErrorMessage)
+func (d *Onedrive) refresh(gen uint64) error {
+	return d.auth.Refresh(d, gen, func() (func(), error) {
+		var token base.Renewal
+		var err error
+		if d.UseOnlineAPI && d.APIAddress != "" {
+			token, err = base.OnlineRenew(d.APIAddress, "onedrive_pr", d.RefreshToken)
+		} else {
+			if d.ClientID == "" || d.ClientSecret == "" {
+				return nil, errs.AuthService
 			}
-			return fmt.Errorf("empty token returned from official API, a wrong refresh token may have been used")
+			token, err = base.DecodeRenewal(base.TokenRequest().SetFormData(map[string]string{
+				"grant_type": "refresh_token", "client_id": d.ClientID, "client_secret": d.ClientSecret,
+				"redirect_uri": d.RedirectUri, "refresh_token": d.RefreshToken,
+			}).Post(d.GetMetaUrl(true, "") + "/common/oauth2/v2.0/token"))
 		}
-		d.AccessToken = resp.AccessToken
-		d.RefreshToken = resp.RefreshToken
-		op.MustSaveDriverStorage(d)
-		return nil
-	}
-	// 使用本地客户端的情况下检查是否为空
-	if d.ClientID == "" || d.ClientSecret == "" {
-		return fmt.Errorf("empty ClientID or ClientSecret")
-	}
-	// 走原有的刷新逻辑
-	url := d.GetMetaUrl(true, "") + "/common/oauth2/v2.0/token"
-	var resp base.TokenResp
-	var e TokenErr
-	_, err := base.RestyClient.R().SetResult(&resp).SetError(&e).SetFormData(map[string]string{
-		"grant_type":    "refresh_token",
-		"client_id":     d.ClientID,
-		"client_secret": d.ClientSecret,
-		"redirect_uri":  d.RedirectUri,
-		"refresh_token": d.RefreshToken,
-	}).Post(url)
-	if err != nil {
-		return err
-	}
-	if e.Error != "" {
-		return fmt.Errorf("%s", e.ErrorDescription)
-	}
-	if resp.RefreshToken == "" {
-		return errs.EmptyToken
-	}
-	d.RefreshToken, d.AccessToken = resp.RefreshToken, resp.AccessToken
-	op.MustSaveDriverStorage(d)
-	return nil
+		if err != nil {
+			return nil, err
+		}
+		if token.Refresh == "" {
+			return nil, errs.AuthService
+		}
+		return func() { d.AccessToken, d.RefreshToken = token.Access, token.Refresh }, nil
+	})
 }
 
-func (d *Onedrive) Request(url string, method string, callback base.ReqCallback, resp interface{}, noRetry ...bool) ([]byte, error) {
+func (d *Onedrive) Request(url, method string, callback base.ReqCallback, resp interface{}, noRetry ...bool) ([]byte, error) {
 	if d.ref != nil {
-		return d.ref.Request(url, method, callback, resp)
+		return d.ref.Request(url, method, callback, resp, noRetry...)
 	}
-	req := base.RestyClient.R()
-	req.SetHeader("Authorization", "Bearer "+d.AccessToken)
-	if callback != nil {
-		callback(req)
-	}
-	if resp != nil {
-		req.SetResult(resp)
-	}
-	var e RespErr
-	req.SetError(&e)
-	res, err := req.Execute(method, url)
-	if err != nil {
-		return nil, err
-	}
-	if e.Error.Code != "" {
-		if e.Error.Code == "InvalidAuthenticationToken" && !utils.IsBool(noRetry...) {
-			err = d.refreshToken()
-			if err != nil {
+	for attempt := 0; ; attempt++ {
+		token, gen := d.auth.Token(&d.AccessToken)
+		req := base.APIRequest(method).SetHeader("Authorization", "Bearer "+token)
+		if callback != nil {
+			callback(req)
+		}
+		if resp != nil {
+			req.SetResult(resp)
+		}
+		var e RespErr
+		res, err := req.SetError(&e).Execute(method, url)
+		if res != nil {
+			if failure := errs.ResourceStatus(res.StatusCode(), res.Header()); failure != nil {
+				return nil, failure
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		if errs.ResourceLimit(0, e.Error.Code, e.Error.Message) {
+			return nil, errs.RateLimited(res.Header())
+		}
+		if e.Error.Code == "InvalidAuthenticationToken" || res.StatusCode() == 401 {
+			if attempt > 0 || utils.IsBool(noRetry...) {
+				return nil, errs.Unauthorized
+			}
+			if err = d.refresh(gen); err != nil {
 				return nil, err
 			}
-			// 刷新后最多重试一次，避免令牌持续无效时无限递归。
-			return d.Request(url, method, callback, resp, true)
+			if method != http.MethodGet && method != http.MethodHead {
+				return nil, errs.Unauthorized
+			}
+			continue
 		}
-		return nil, errors.New(e.Error.Message)
+		if e.Error.Code != "" || res.IsError() {
+			return nil, fmt.Errorf("onedrive status code: %d", res.StatusCode())
+		}
+		return res.Body(), nil
 	}
-	return res.Body(), nil
 }
 
 func (d *Onedrive) getFiles(path string) ([]File, error) {
@@ -276,17 +245,22 @@ func (d *Onedrive) upBig(ctx context.Context, dstDir model.Obj, stream model.Fil
 				defer res.Body.Close()
 				// https://learn.microsoft.com/zh-cn/onedrive/developer/rest-api/api/driveitem_createuploadsession
 				switch {
+				case res.StatusCode == 404:
+					return retry.Unrecoverable(errs.ObjectNotFound)
+				case res.StatusCode == 429:
+					return retry.Unrecoverable(&errs.RateLimitError{RetryAfter: errs.SafeRetryAfter(res.Header.Get("Retry-After"))})
+				case res.StatusCode == 401:
+					return retry.Unrecoverable(errs.Unauthorized)
 				case res.StatusCode >= 500 && res.StatusCode <= 504:
 					return fmt.Errorf("server error: %d", res.StatusCode)
 				case res.StatusCode != 201 && res.StatusCode != 202 && res.StatusCode != 200:
-					data, _ := io.ReadAll(res.Body)
-					return errors.New(string(data))
+					return retry.Unrecoverable(fmt.Errorf("upload status code: %d", res.StatusCode))
 				default:
 					return nil
 				}
 			},
 			retry.Context(ctx),
-			retry.Attempts(3),
+			retry.Attempts(3), retry.LastErrorOnly(true),
 			retry.DelayType(retry.BackOffDelay),
 			retry.Delay(time.Second),
 		)

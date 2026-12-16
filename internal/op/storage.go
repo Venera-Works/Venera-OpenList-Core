@@ -92,7 +92,7 @@ func CreateStorage(ctx context.Context, storage model.Storage) (uint, error) {
 	if err != nil {
 		return storage.ID, errors.Wrap(err, "failed init storage but storage is already created")
 	}
-	log.Debugf("storage %+v is created", storageDriver)
+	log.Debugf("storage %s is created", storage.MountPath)
 	return storage.ID, nil
 }
 
@@ -109,7 +109,7 @@ func LoadStorage(ctx context.Context, storage model.Storage) error {
 
 	err = initStorage(ctx, storage, storageDriver)
 	go callStorageHooks("add", storageDriver)
-	log.Debugf("storage %+v is created", storageDriver)
+	log.Debugf("storage %s is created", storage.MountPath)
 	return err
 }
 
@@ -124,8 +124,16 @@ func initStorage(ctx context.Context, storage model.Storage, storageDriver drive
 	storageDriver.SetStorage(storage)
 	driverStorage := storageDriver.GetStorage()
 	defer func() {
-		if err := recover(); err != nil {
-			errInfo := fmt.Sprintf("[panic] err: %v\nstack: %s\n", err, getCurrentGoroutineStack())
+		if recovered := recover(); recovered != nil {
+			if storage.EmbeddedWriter != nil {
+				err = errs.AuthService
+				driverStorage.SetStatus(err.Error())
+				if saveErr := storage.EmbeddedWriter.SaveStorage(*driverStorage, false, err); saveErr != nil {
+					err = saveErr
+				}
+				return
+			}
+			errInfo := fmt.Sprintf("[panic] err: %v\nstack: %s\n", recovered, getCurrentGoroutineStack())
 			log.Errorf("panic init storage: %s", errInfo)
 			driverStorage.SetStatus(errInfo)
 			MustSaveDriverStorage(storageDriver)
@@ -159,6 +167,25 @@ func initStorage(ctx context.Context, storage model.Storage, storageDriver drive
 	}
 	if err == nil {
 		err = storageDriver.Init(ctx)
+	}
+	if storage.EmbeddedWriter != nil {
+		if errors.Is(err, errs.RefreshRequired) {
+			return err
+		}
+		if err != nil {
+			driverStorage.SetStatus("mount failed")
+		} else {
+			driverStorage.SetStatus(WORK)
+		}
+		if !errors.Is(err, errs.AuthPersist) {
+			if saveErr := saveEmbedded(storageDriver, false, err); saveErr != nil {
+				return saveErr
+			}
+		}
+		if err == nil {
+			storagesMap.Store(driverStorage.MountPath, storageDriver)
+		}
+		return err
 	}
 	storagesMap.Store(driverStorage.MountPath, storageDriver)
 	if err != nil {
@@ -278,9 +305,19 @@ func UpdateStorage(ctx context.Context, storage model.Storage) error {
 		return errors.Wrapf(err, "failed drop storage")
 	}
 
+	// A zero-valued addition is essential for a replacement grant. Leave
+	// unrelated drivers and their existing reference semantics untouched.
+	switch storage.Driver {
+	case "BaiduNetdisk", "GoogleDrive", "123 Open", "115 Open", "Onedrive", "Quark", "UC":
+		create, err := GetDriver(storage.Driver)
+		if err != nil {
+			return err
+		}
+		storageDriver = create()
+	}
 	err = initStorage(ctx, storage, storageDriver)
 	go callStorageHooks("update", storageDriver)
-	log.Debugf("storage %+v is update", storageDriver)
+	log.Debugf("storage %s is updated", storage.MountPath)
 	return err
 }
 
@@ -313,11 +350,12 @@ func DeleteStorageById(ctx context.Context, id uint) error {
 }
 
 // MustSaveDriverStorage call from specific driver
-func MustSaveDriverStorage(driver driver.Driver) {
-	err := saveDriverStorage(driver)
+func MustSaveDriverStorage(driver driver.Driver) error {
+	err := SaveDriverStorage(driver)
 	if err != nil {
 		log.Errorf("failed save driver storage: %s", err)
 	}
+	return err
 }
 
 const (
@@ -334,10 +372,14 @@ func isTransientDBError(err error) bool {
 
 // 刷新后的令牌可能立即替代旧令牌，仅对数据库暂时锁定做有限重试。
 func updateStorageWithRetry(storage *model.Storage) error {
+	return RetryStorageWrite(func() error { return db.UpdateStorage(storage) })
+}
+
+func RetryStorageWrite(write func() error) error {
 	var err error
 	delay := storageSaveBaseDelay
 	for attempt := 0; attempt < storageSaveAttempts; attempt++ {
-		if err = db.UpdateStorage(storage); err == nil {
+		if err = write(); err == nil {
 			return nil
 		}
 		if !isTransientDBError(err) {
@@ -349,6 +391,40 @@ func updateStorageWithRetry(storage *model.Storage) error {
 		}
 	}
 	return err
+}
+
+// SaveDriverStorage lets rotating-token drivers surface a failed commit.
+func SaveDriverStorage(driver driver.Driver) error {
+	if driver.GetStorage().EmbeddedWriter != nil {
+		return saveEmbedded(driver, true, nil)
+	}
+	if err := saveDriverStorage(driver); err != nil {
+		return errs.AuthPersist
+	}
+	return nil
+}
+
+func saveEmbedded(d driver.Driver, rotation bool, cause error) error {
+	storage := *d.GetStorage()
+	addition, err := utils.Json.MarshalToString(d.GetAddition())
+	if err != nil {
+		return errs.AuthPersist
+	}
+	storage.Addition = addition
+	return storage.EmbeddedWriter.SaveStorage(storage, rotation, cause)
+}
+
+// UnmountEmbedded is called after draining users of the previous binding.
+// Its writer has already been retired before Drop can attempt a late save.
+func UnmountEmbedded(mount string) {
+	d, ok := storagesMap.Load(mount)
+	if !ok {
+		return
+	}
+	storagesMap.Delete(mount)
+	Cache.DeleteDirectoryTree(d, "/")
+	Cache.InvalidateStorageDetails(d)
+	_ = d.Drop(context.Background())
 }
 
 func saveDriverStorage(driver driver.Driver) error {

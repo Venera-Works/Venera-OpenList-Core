@@ -10,12 +10,14 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/go-resty/resty/v2"
 )
 
 type GoogleDrive struct {
 	model.Storage
+	auth op.AuthGate
 	Addition
 	AccessToken            string
 	ServiceAccountFile     int
@@ -60,7 +62,7 @@ func (d *GoogleDrive) Link(ctx context.Context, file model.Obj, args model.LinkA
 	link := model.Link{
 		URL: url + "&alt=media&acknowledgeAbuse=true",
 		Header: http.Header{
-			"Authorization": []string{"Bearer " + d.AccessToken},
+			"Authorization": []string{"Bearer " + d.auth.Access(&d.AccessToken)},
 		},
 	}
 	return &link, nil
@@ -130,9 +132,10 @@ func (d *GoogleDrive) Put(ctx context.Context, dstDir model.Obj, stream model.Fi
 		}
 		url = "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true"
 	}
+	access, gen := d.auth.Token(&d.AccessToken)
 	req := base.NoRedirectClient.R().
 		SetHeaders(map[string]string{
-			"Authorization":           "Bearer " + d.AccessToken,
+			"Authorization":           "Bearer " + access,
 			"X-Upload-Content-Type":   stream.GetMimetype(),
 			"X-Upload-Content-Length": strconv.FormatInt(stream.GetSize(), 10),
 		}).
@@ -145,15 +148,20 @@ func (d *GoogleDrive) Put(ctx context.Context, dstDir model.Obj, stream model.Fi
 	if err != nil {
 		return err
 	}
-	if e.Error.Code != 0 {
-		if e.Error.Code == 401 {
-			err = d.refreshToken()
-			if err != nil {
-				return err
-			}
-			return d.Put(ctx, dstDir, stream, up)
+	if failure := errs.ResourceStatus(res.StatusCode(), res.Header()); failure != nil {
+		return failure
+	}
+	if e.isLimited() {
+		return &errs.RateLimitError{RetryAfter: errs.SafeRetryAfter(res.Header().Get("Retry-After"))}
+	}
+	if res.StatusCode() == 401 || e.Error.Code == 401 {
+		if err = d.refresh(gen); err != nil {
+			return err
 		}
-		return fmt.Errorf("%s: %v", e.Error.Message, e.Error.Errors)
+		return errs.Unauthorized
+	}
+	if res.IsError() || e.Error.Code != 0 {
+		return fmt.Errorf("google upload status code: %d", res.StatusCode())
 	}
 	putUrl := res.Header().Get("location")
 	if stream.GetSize() < d.ChunkSize*1024*1024 {

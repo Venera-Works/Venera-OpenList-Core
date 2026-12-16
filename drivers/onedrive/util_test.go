@@ -3,14 +3,23 @@ package onedrive
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/db"
+	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/glebarez/sqlite"
 	"github.com/go-resty/resty/v2"
@@ -121,7 +130,7 @@ func TestRequestRefreshRetriesOnce(t *testing.T) {
 				req.SetHeader("X-Test", "preserved")
 			}, &result, tc.noRetry)
 			if tc.wantError {
-				if err == nil || err.Error() != "token rejected" || body != nil {
+				if !errors.Is(err, errs.Unauthorized) || body != nil {
 					t.Fatalf("预期令牌错误和空响应，实际响应 %q，错误 %v", body, err)
 				}
 			} else if err != nil || result.ID != "root" || string(body) != `{"id":"root"}` {
@@ -184,6 +193,127 @@ func TestGetDriveRefreshesExpiredToken(t *testing.T) {
 			}
 			if requests != 2 || refreshes != 1 {
 				t.Fatalf("请求/刷新次数 = %d/%d，预期 2/1", requests, refreshes)
+			}
+		})
+	}
+}
+
+func TestRenewalCoalescesFailures(t *testing.T) {
+	for _, tc := range []struct {
+		status     int
+		body, code string
+	}{
+		{500, `{"text":"invalid_grant"}`, "invalid_grant"},
+		{400, `{"error":"invalid_client","error_description":"refresh_ui=private"}`, "invalid_client"},
+		{401, `{"error":"invalid_grant"}`, "invalid_grant"},
+		{429, `{"text":"private"}`, "rate_limited"},
+		{503, `{"error":"invalid_grant"}`, "auth_service_error"},
+		{200, `{}`, "auth_service_error"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			var calls atomic.Int32
+			d := newTokenTestDriver(t, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			})
+			var wg sync.WaitGroup
+			for range 8 {
+				wg.Go(func() {
+					if err := d.refreshToken(); errs.AuthCode(err) != tc.code {
+						t.Errorf("unexpected error: %v", err)
+					}
+				})
+			}
+			wg.Wait()
+			if calls.Load() != 1 {
+				t.Fatalf("exchanges: %d", calls.Load())
+			}
+		})
+	}
+}
+
+func TestOneDriveResourceStatuses(t *testing.T) {
+	for _, tc := range []struct {
+		status int
+		body   string
+		want   error
+	}{
+		{404, "", errs.ObjectNotFound},
+		{403, `{"error":{"code":"accessDenied","message":"private file 404"}}`, nil},
+		{403, `{"error":{"code":"activityLimitReached","message":"request throttled"}}`, &errs.RateLimitError{}},
+		{429, "", &errs.RateLimitError{}},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			d := newTokenTestDriver(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/refresh" {
+					t.Error("resource failure triggered token refresh")
+				}
+				w.Header().Set("Retry-After", "57")
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			})
+			_, err := d.GetFile("/book.cbz")
+			var limit *errs.RateLimitError
+			switch tc.want.(type) {
+			case *errs.RateLimitError:
+				if !errors.As(err, &limit) || limit.RetryAfter != "57" {
+					t.Errorf("lost cooldown: %v", err)
+				}
+			case nil:
+				if err == nil || errs.IsNotFoundError(err) || errs.AuthCode(err) != "" {
+					t.Error("permission error misclassified")
+				}
+			default:
+				if !errors.Is(err, tc.want) {
+					t.Errorf("missing resource: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestUnsentExchangeCanRecover(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause error
+		sent  bool
+	}{
+		{"dns", &net.DNSError{Err: "not found", Name: "private"}, false},
+		{"dial", &net.OpError{Op: "dial", Err: errors.New("private")}, false},
+		{"response timeout", &net.OpError{Op: "read", Err: context.DeadlineExceeded}, true},
+		{"interrupted", io.ErrUnexpectedEOF, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newTokenTestDriver(t, func(http.ResponseWriter, *http.Request) { t.Fatal("unexpected network call") })
+			calls := 0
+			base.RestyClient.SetTransport(tokenTestTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 1 {
+					return nil, &url.Error{Op: "Get", URL: "https://invalid.test/?refresh_ui=private", Err: tc.cause}
+				}
+				recorder := httptest.NewRecorder()
+				fmt.Fprint(recorder, `{"access_token":"next","refresh_token":"rotated"}`)
+				return recorder.Result(), nil
+			}))
+			err := d.refreshToken()
+			if err == nil || strings.Contains(err.Error(), "private") || strings.Contains(err.Error(), "refresh_ui") || errs.UncertainExchange(err) != tc.sent {
+				t.Fatal("unsafe transport classification")
+			}
+			if tc.sent && !errors.Is(err, errs.RefreshUncertain) || !tc.sent && !errors.Is(err, errs.AuthService) {
+				t.Fatal("incorrect transport code")
+			}
+			if err = d.refreshToken(); err == nil || calls != 1 {
+				t.Fatal("missing backoff")
+			}
+			time.Sleep(errs.RetryDelay(err) + 50*time.Millisecond)
+			err = d.refreshToken()
+			if tc.sent {
+				if !errors.Is(err, errs.RefreshUncertain) || calls != 1 {
+					t.Fatal("ambiguous exchange was replayed")
+				}
+			} else if err != nil || calls != 2 || d.RefreshToken != "rotated" {
+				t.Fatal("unsent exchange did not recover")
 			}
 		})
 	}

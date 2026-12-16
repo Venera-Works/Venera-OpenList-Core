@@ -14,8 +14,8 @@ import (
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
+	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
-	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/pkg/cookie"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/go-resty/resty/v2"
@@ -26,9 +26,10 @@ import (
 
 func (d *QuarkOrUC) request(pathname string, method string, callback base.ReqCallback, resp interface{}) ([]byte, error) {
 	u := d.conf.api + pathname
+	current, gen := d.auth.Token(&d.Cookie)
 	req := base.RestyClient.R()
 	req.SetHeaders(map[string]string{
-		"Cookie":  d.Cookie,
+		"Cookie":  current,
 		"Accept":  "application/json, text/plain, */*",
 		"Referer": d.conf.referer,
 	})
@@ -43,23 +44,40 @@ func (d *QuarkOrUC) request(pathname string, method string, callback base.ReqCal
 	var e Resp
 	req.SetError(&e)
 	res, err := req.Execute(method, u)
+	if res != nil {
+		if failure := errs.ResourceStatus(res.StatusCode(), res.Header()); failure != nil {
+			return nil, failure
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
-	__puus := cookie.GetCookie(res.Cookies(), "__puus")
-	if __puus != nil {
-		d.Cookie = cookie.SetStr(d.Cookie, "__puus", __puus.Value)
-		op.MustSaveDriverStorage(d)
+	next := current
+	if c := cookie.GetCookie(res.Cookies(), "__puus"); c != nil && c.Value != "" {
+		next = cookie.SetStr(next, "__puus", c.Value)
 	}
-
 	if d.UseTransCodingAddress && d.config.Name == "Quark" {
-		__pus := cookie.GetCookie(res.Cookies(), "__pus")
-		if __pus != nil {
-			d.Cookie = cookie.SetStr(d.Cookie, "__pus", __pus.Value)
-			op.MustSaveDriverStorage(d)
+		if c := cookie.GetCookie(res.Cookies(), "__pus"); c != nil && c.Value != "" {
+			next = cookie.SetStr(next, "__pus", c.Value)
 		}
 	}
-
+	if next != current {
+		if err := d.auth.Refresh(d, gen, func() (func(), error) { return func() { d.Cookie = next }, nil }); err != nil {
+			return nil, err
+		}
+	}
+	if res.IsSuccess() {
+		// Look for a limit in a successful HTTP envelope without changing
+		// the driver's handling of other business responses.
+		code := utils.Json.Get(res.Body(), "code").ToInt()
+		status := utils.Json.Get(res.Body(), "status").ToInt()
+		if status == 429 || ((code != 0 || status >= 400) && errs.ResourceLimit(code, utils.Json.Get(res.Body(), "message").ToString())) {
+			return nil, errs.RateLimited(res.Header())
+		}
+	}
+	if e.Status == 429 || errs.ResourceLimit(e.Code, e.Message) {
+		return nil, errs.RateLimited(res.Header())
+	}
 	if e.Status >= 400 || e.Code != 0 {
 		return nil, errors.New(e.Message)
 	}
@@ -127,7 +145,7 @@ func (d *QuarkOrUC) getDownloadLink(file model.Obj) (*model.Link, error) {
 	return &model.Link{
 		URL: resp.Data[0].DownloadUrl,
 		Header: http.Header{
-			"Cookie":     []string{d.Cookie},
+			"Cookie":     []string{d.auth.Access(&d.Cookie)},
 			"Referer":    []string{d.conf.referer},
 			"User-Agent": []string{ua},
 		},

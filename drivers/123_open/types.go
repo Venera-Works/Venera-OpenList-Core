@@ -1,6 +1,7 @@
 package _123_open
 
 import (
+	"context"
 	"strconv"
 	"time"
 
@@ -14,16 +15,26 @@ type ApiInfo struct {
 	token chan struct{}
 }
 
-func (a *ApiInfo) Require() {
-	if a.qps > 0 {
-		a.token <- struct{}{}
+func (a *ApiInfo) Require() { _ = a.RequireContext(context.Background()) }
+func (a *ApiInfo) RequireContext(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	if a.qps > 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case a.token <- struct{}{}:
+		}
+	}
+	return nil
 }
 
 func (a *ApiInfo) Release() {
 	if a.qps > 0 {
+		token := a.token
 		time.AfterFunc(time.Second, func() {
-			<-a.token
+			<-token
 		})
 	}
 }
@@ -157,7 +168,7 @@ type UserInfoResp struct {
 type FileListResp struct {
 	BaseResp
 	Data struct {
-		LastFileId int64  `json:"lastFileId"`
+		LastFileId *int64 `json:"lastFileId"`
 		FileList   []File `json:"fileList"`
 	} `json:"data"`
 }

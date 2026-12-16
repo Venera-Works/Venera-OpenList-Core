@@ -4,12 +4,12 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
-	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/internal/stream"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 )
@@ -17,7 +17,7 @@ import (
 type Open123 struct {
 	model.Storage
 	Addition
-	UID uint64
+	uid atomic.Uint64
 	tm  *tokenManager
 }
 
@@ -36,7 +36,7 @@ func (d *Open123) Init(ctx context.Context) error {
 
 	d.tm = &tokenManager{}
 
-	_, err := d.getAccessToken("")
+	_, err := d.accessToken(ctx, "")
 	if err != nil {
 		return fmt.Errorf("init get access token error: %w", err)
 	}
@@ -45,7 +45,7 @@ func (d *Open123) Init(ctx context.Context) error {
 }
 
 func (d *Open123) Drop(ctx context.Context) error {
-	op.MustSaveDriverStorage(d)
+	// Credentials are persisted at rotation, never from a retiring driver.
 	return nil
 }
 
@@ -57,18 +57,30 @@ func (d *Open123) List(ctx context.Context, dir model.Obj, args model.ListArgs) 
 	}
 	res := make([]File, 0)
 
+	seen := map[int64]bool{0: true}
 	for fileLastId != -1 {
-		files, err := d.getFiles(parentFileId, 100, fileLastId)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		files, err := d.getFiles(ctx, parentFileId, 100, fileLastId)
 		if err != nil {
 			return nil, err
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		cursor := files.Data.LastFileId
+		if cursor == nil || files.Data.FileList == nil || *cursor < -1 || seen[*cursor] || (*cursor != -1 && len(files.Data.FileList) == 0) {
+			return nil, fmt.Errorf("invalid 123 file-list page")
+		}
+		seen[*cursor] = true
 		// 目前123panAPI请求，trashed失效，只能通过遍历过滤
 		for i := range files.Data.FileList {
 			if files.Data.FileList[i].Trashed == 0 {
 				res = append(res, files.Data.FileList[i])
 			}
 		}
-		fileLastId = files.Data.LastFileId
+		fileLastId = *cursor
 	}
 	return utils.SliceConvert(res, func(src File) (model.Obj, error) {
 		return src, nil
@@ -79,7 +91,7 @@ func (d *Open123) Link(ctx context.Context, file model.Obj, args model.LinkArgs)
 	fileId, _ := strconv.ParseInt(file.GetID(), 10, 64)
 
 	if d.DirectLink {
-		res, err := d.getDirectLink(fileId)
+		res, err := d.getDirectLink(ctx, fileId)
 		if err != nil {
 			return nil, err
 		}
@@ -111,7 +123,7 @@ func (d *Open123) Link(ctx context.Context, file model.Obj, args model.LinkArgs)
 		}, nil
 	}
 
-	res, err := d.getDownloadInfo(fileId)
+	res, err := d.getDownloadInfo(ctx, fileId)
 	if err != nil {
 		return nil, err
 	}
@@ -122,19 +134,19 @@ func (d *Open123) Link(ctx context.Context, file model.Obj, args model.LinkArgs)
 func (d *Open123) MakeDir(ctx context.Context, parentDir model.Obj, dirName string) error {
 	parentFileId, _ := strconv.ParseInt(parentDir.GetID(), 10, 64)
 
-	return d.mkdir(parentFileId, dirName)
+	return d.mkdir(ctx, parentFileId, dirName)
 }
 
 func (d *Open123) Move(ctx context.Context, srcObj, dstDir model.Obj) error {
 	toParentFileID, _ := strconv.ParseInt(dstDir.GetID(), 10, 64)
 
-	return d.move(srcObj.(File).FileId, toParentFileID)
+	return d.move(ctx, srcObj.(File).FileId, toParentFileID)
 }
 
 func (d *Open123) Rename(ctx context.Context, srcObj model.Obj, newName string) error {
 	fileId, _ := strconv.ParseInt(srcObj.GetID(), 10, 64)
 
-	return d.rename(fileId, newName)
+	return d.rename(ctx, fileId, newName)
 }
 
 func (d *Open123) Copy(ctx context.Context, srcObj, dstDir model.Obj) error {
@@ -146,7 +158,7 @@ func (d *Open123) Copy(ctx context.Context, srcObj, dstDir model.Obj) error {
 		return fmt.Errorf("parse parentFileID error: %v", err)
 	}
 	etag := srcObj.(File).Etag
-	createResp, err := d.create(parentFileId, srcObj.GetName(), etag, srcObj.GetSize(), 2, false)
+	createResp, err := d.create(ctx, parentFileId, srcObj.GetName(), etag, srcObj.GetSize(), 2, false)
 	if err != nil {
 		return err
 	}
@@ -160,7 +172,7 @@ func (d *Open123) Copy(ctx context.Context, srcObj, dstDir model.Obj) error {
 func (d *Open123) Remove(ctx context.Context, obj model.Obj) error {
 	fileId, _ := strconv.ParseInt(obj.GetID(), 10, 64)
 
-	return d.trash(fileId)
+	return d.trash(ctx, fileId)
 }
 
 func (d *Open123) Put(ctx context.Context, dstDir model.Obj, file model.FileStreamer, up driver.UpdateProgress) (model.Obj, error) {
@@ -174,7 +186,10 @@ func (d *Open123) Put(ctx context.Context, dstDir model.Obj, file model.FileStre
 	// 尝试 SHA1 秒传
 	sha1Hash := file.GetHash().GetHash(utils.SHA1)
 	if len(sha1Hash) == utils.SHA1.Width {
-		resp, err := d.sha1Reuse(parentFileId, file.GetName(), sha1Hash, file.GetSize(), 2)
+		resp, err := d.sha1Reuse(ctx, parentFileId, file.GetName(), sha1Hash, file.GetSize(), 2)
+		if errs.AuthCode(err) != "" {
+			return nil, err
+		}
 		if err == nil && resp.Data.Reuse {
 			return File{
 				FileName: file.GetName(),
@@ -194,7 +209,7 @@ func (d *Open123) Put(ctx context.Context, dstDir model.Obj, file model.FileStre
 			return nil, err
 		}
 	}
-	createResp, err := d.create(parentFileId, file.GetName(), etag, file.GetSize(), 2, false)
+	createResp, err := d.create(ctx, parentFileId, file.GetName(), etag, file.GetSize(), 2, false)
 	if err != nil {
 		return nil, err
 	}
@@ -220,7 +235,10 @@ func (d *Open123) Put(ctx context.Context, dstDir model.Obj, file model.FileStre
 
 	// 3. 上传完毕
 	for range 60 {
-		uploadCompleteResp, err := d.complete(createResp.Data.PreuploadID)
+		uploadCompleteResp, err := d.complete(ctx, createResp.Data.PreuploadID)
+		if errs.AuthCode(err) != "" {
+			return nil, err
+		}
 		// 返回错误代码未知，如：20103，文档也没有具体说
 		if err == nil && uploadCompleteResp.Data.Completed && uploadCompleteResp.Data.FileID != 0 {
 			up(100)
@@ -233,7 +251,11 @@ func (d *Open123) Put(ctx context.Context, dstDir model.Obj, file model.FileStre
 			}, nil
 		}
 		// 若接口返回的completed为 false 时，则需间隔1秒继续轮询此接口，获取上传最终结果。
-		time.Sleep(time.Second)
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Second):
+		}
 	}
 	return nil, fmt.Errorf("upload complete timeout")
 }

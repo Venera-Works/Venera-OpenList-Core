@@ -33,7 +33,12 @@ func NewCacheManager() *CacheManager {
 var Cache = NewCacheManager()
 
 func Key(storage driver.Driver, path string) string {
-	return utils.GetFullPath(storage.GetStorage().MountPath, path)
+	row := storage.GetStorage()
+	key := utils.GetFullPath(row.MountPath, path)
+	if binding, ok := row.EmbeddedWriter.(interface{ CacheID() string }); ok {
+		return "/" + binding.CacheID() + key
+	}
+	return key
 }
 
 // recursively delete directory and its children from dirCache

@@ -9,6 +9,7 @@ import (
 
 	sdk "github.com/OpenListTeam/115-sdk-go"
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
+	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	netutil "github.com/OpenListTeam/OpenList/v4/internal/net"
 	streamPkg "github.com/OpenListTeam/OpenList/v4/internal/stream"
@@ -98,7 +99,7 @@ func (d *Open115) multpartUpload(ctx context.Context, stream model.FileStreamer,
 		if err := d.WaitLimit(ctx); err != nil {
 			return err
 		}
-		token, err := d.client.UploadGetToken(ctx)
+		token, err := d.client().UploadGetToken(ctx)
 		if err != nil {
 			return err
 		}
@@ -161,7 +162,7 @@ func (d *Open115) multpartUpload(ctx context.Context, stream model.FileStreamer,
 			})
 		},
 			retry.Context(ctx),
-			retry.Attempts(3),
+			retry.Attempts(3), retry.LastErrorOnly(true), retry.RetryIf(func(err error) bool { return errs.AuthCode(err) == "" }),
 			retry.DelayType(retry.BackOffDelay),
 			retry.Delay(time.Second))
 		ss.FreeSectionReader(rd)

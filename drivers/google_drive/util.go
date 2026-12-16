@@ -12,14 +12,13 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/OpenListTeam/OpenList/v4/internal/op"
-	"github.com/OpenListTeam/OpenList/v4/internal/stream"
-	"github.com/avast/retry-go"
-
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
+	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/internal/stream"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
+	"github.com/avast/retry-go"
 	"github.com/go-resty/resty/v2"
 	"github.com/golang-jwt/jwt/v4"
 	log "github.com/sirupsen/logrus"
@@ -49,42 +48,30 @@ type googleDriveServiceAccount struct {
 }
 
 func (d *GoogleDrive) refreshToken() error {
-	// 使用在线API刷新Token，无需ClientID和ClientSecret
-	if d.UseOnlineAPI && len(d.APIAddress) > 0 {
-		u := d.APIAddress
-		var resp struct {
-			RefreshToken string `json:"refresh_token"`
-			AccessToken  string `json:"access_token"`
-			ErrorMessage string `json:"text"`
-		}
-		_, err := base.RestyClient.R().
-			SetResult(&resp).
-			SetQueryParams(map[string]string{
-				"refresh_ui": d.RefreshToken,
-				"server_use": "true",
-				"driver_txt": "googleui_go",
-			}).
-			Get(u)
+	_, gen := d.auth.Token(&d.AccessToken)
+	return d.refresh(gen)
+}
+func (d *GoogleDrive) refresh(gen uint64) error {
+	return d.auth.Refresh(d, gen, func() (func(), error) {
+		token, err := d.exchange()
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if resp.RefreshToken == "" || resp.AccessToken == "" {
-			if resp.ErrorMessage != "" {
-				return fmt.Errorf("failed to refresh token: %s", resp.ErrorMessage)
+		return func() {
+			d.AccessToken = token.Access
+			if token.Refresh != "" {
+				d.RefreshToken = token.Refresh
 			}
-			return fmt.Errorf("empty token returned from official API, a wrong refresh token may have been used")
-		}
-		d.AccessToken = resp.AccessToken
-		d.RefreshToken = resp.RefreshToken
-		op.MustSaveDriverStorage(d)
-		return nil
+		}, nil
+	})
+}
+func (d *GoogleDrive) exchange() (base.Renewal, error) {
+	if d.UseOnlineAPI && d.APIAddress != "" {
+		return base.OnlineRenew(d.APIAddress, "googleui_go", d.RefreshToken)
 	}
-	// 使用本地客户端的情况下检查是否为空
 	if d.ClientID == "" || d.ClientSecret == "" {
-		return fmt.Errorf("empty ClientID or ClientSecret")
+		return base.Renewal{}, errs.AuthService
 	}
-	// 走原有的刷新逻辑
-
 	// googleDriveServiceAccountFile gdsaFile
 	gdsaFile, gdsaFileErr := os.Stat(d.RefreshToken)
 	if gdsaFileErr == nil {
@@ -94,7 +81,7 @@ func (d *GoogleDrive) refreshToken() error {
 				gdsaReadDir, gdsaDirErr := os.ReadDir(d.RefreshToken)
 				if gdsaDirErr != nil {
 					log.Error("read dir fail")
-					return gdsaDirErr
+					return base.Renewal{}, errs.AuthService
 				}
 				var gdsaFileList []string
 				for _, fi := range gdsaReadDir {
@@ -111,28 +98,25 @@ func (d *GoogleDrive) refreshToken() error {
 					}
 				}
 				d.ServiceAccountFileList = gdsaFileList
-				gdsaFileThis = d.ServiceAccountFileList[d.ServiceAccountFile]
-				d.ServiceAccountFile++
-			} else {
-				if d.ServiceAccountFile < len(d.ServiceAccountFileList) {
-					d.ServiceAccountFile++
-				} else {
-					d.ServiceAccountFile = 0
-				}
-				gdsaFileThis = d.ServiceAccountFileList[d.ServiceAccountFile]
+
 			}
+			if len(d.ServiceAccountFileList) == 0 {
+				return base.Renewal{}, errs.AuthService
+			}
+			gdsaFileThis = d.ServiceAccountFileList[d.ServiceAccountFile%len(d.ServiceAccountFileList)]
+			d.ServiceAccountFile = (d.ServiceAccountFile + 1) % len(d.ServiceAccountFileList)
 		}
 
 		gdsaFileThisContent, err := os.ReadFile(gdsaFileThis)
 		if err != nil {
-			return err
+			return base.Renewal{}, errs.AuthService
 		}
 
 		// Now let's unmarshal the data into `payload`
 		var jsonData googleDriveServiceAccount
 		err = utils.Json.Unmarshal(gdsaFileThisContent, &jsonData)
 		if err != nil {
-			return err
+			return base.Renewal{}, errs.AuthService
 		}
 
 		gdsaScope := "https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/drive.appdata https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.metadata https://www.googleapis.com/auth/drive.metadata.readonly https://www.googleapis.com/auth/drive.readonly https://www.googleapis.com/auth/drive.scripts"
@@ -143,7 +127,13 @@ func (d *GoogleDrive) refreshToken() error {
 
 		// load private key from string
 		privateKeyPem, _ := pem.Decode([]byte(jsonData.PrivateKey))
-		privateKey, _ := x509.ParsePKCS8PrivateKey(privateKeyPem.Bytes)
+		if privateKeyPem == nil {
+			return base.Renewal{}, errs.AuthService
+		}
+		privateKey, err := x509.ParsePKCS8PrivateKey(privateKeyPem.Bytes)
+		if err != nil {
+			return base.Renewal{}, errs.AuthService
+		}
 
 		jwtToken := jwt.NewWithClaims(jwt.SigningMethodRS256,
 			jwt.MapClaims{
@@ -155,77 +145,66 @@ func (d *GoogleDrive) refreshToken() error {
 			})
 		assertion, err := jwtToken.SignedString(privateKey)
 		if err != nil {
-			return err
+			return base.Renewal{}, errs.AuthService
 		}
 
-		var resp base.TokenResp
-		var e TokenError
-		res, err := base.RestyClient.R().SetResult(&resp).SetError(&e).
-			SetFormData(map[string]string{
-				"assertion":  assertion,
-				"grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
-			}).Post(jsonData.TokenURI)
-		if err != nil {
-			return err
+		token, err := base.DecodeRenewal(base.TokenRequest().SetFormData(map[string]string{
+			"assertion": assertion, "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+		}).Post(jsonData.TokenURI))
+		token.Refresh = "" // Never replace the configured service-account path.
+		if err == errs.RefreshUncertain {
+			err = errs.AuthService
 		}
-		log.Debug(res.String())
-		if e.Error != "" {
-			return fmt.Errorf(e.Error)
-		}
-		d.AccessToken = resp.AccessToken
-		return nil
-	} else if os.IsExist(gdsaFileErr) {
-		return gdsaFileErr
+		return token, err
 	}
-	url := "https://www.googleapis.com/oauth2/v4/token"
-	var resp base.TokenResp
-	var e TokenError
-	res, err := base.RestyClient.R().SetResult(&resp).SetError(&e).
-		SetFormData(map[string]string{
-			"client_id":     d.ClientID,
-			"client_secret": d.ClientSecret,
-			"refresh_token": d.RefreshToken,
-			"grant_type":    "refresh_token",
-		}).Post(url)
-	if err != nil {
-		return err
-	}
-	log.Debug(res.String())
-	if e.Error != "" {
-		return fmt.Errorf(e.Error)
-	}
-	d.AccessToken = resp.AccessToken
-	return nil
+	return base.DecodeRenewal(base.TokenRequest().SetFormData(map[string]string{
+		"client_id": d.ClientID, "client_secret": d.ClientSecret, "refresh_token": d.RefreshToken,
+		"grant_type": "refresh_token",
+	}).Post("https://www.googleapis.com/oauth2/v4/token"))
 }
 
-func (d *GoogleDrive) request(url string, method string, callback base.ReqCallback, resp interface{}) ([]byte, error) {
-	req := base.RestyClient.R()
-	req.SetHeader("Authorization", "Bearer "+d.AccessToken)
-	req.SetQueryParam("includeItemsFromAllDrives", "true")
-	req.SetQueryParam("supportsAllDrives", "true")
-	if callback != nil {
-		callback(req)
-	}
-	if resp != nil {
-		req.SetResult(resp)
-	}
-	var e Error
-	req.SetError(&e)
-	res, err := req.Execute(method, url)
-	if err != nil {
-		return nil, err
-	}
-	if e.Error.Code != 0 {
-		if e.Error.Code == 401 {
-			err = d.refreshToken()
-			if err != nil {
+func (d *GoogleDrive) request(url, method string, callback base.ReqCallback, resp any) ([]byte, error) {
+	for attempt := 0; ; attempt++ {
+		token, gen := d.auth.Token(&d.AccessToken)
+		req := base.APIRequest(method).SetHeader("Authorization", "Bearer "+token)
+		req.SetQueryParam("includeItemsFromAllDrives", "true")
+		req.SetQueryParam("supportsAllDrives", "true")
+		if callback != nil {
+			callback(req)
+		}
+		if resp != nil {
+			req.SetResult(resp)
+		}
+		var e Error
+		res, err := req.SetError(&e).Execute(method, url)
+		if res != nil {
+			if failure := errs.ResourceStatus(res.StatusCode(), res.Header()); failure != nil {
+				return nil, failure
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		if e.isLimited() {
+			return nil, errs.RateLimited(res.Header())
+		}
+		if res.StatusCode() == 401 || e.Error.Code == 401 {
+			if attempt > 0 {
+				return nil, errs.Unauthorized
+			}
+			if err = d.refresh(gen); err != nil {
 				return nil, err
 			}
-			return d.request(url, method, callback, resp)
+			if method != http.MethodGet && method != http.MethodHead {
+				return nil, errs.Unauthorized
+			}
+			continue
 		}
-		return nil, fmt.Errorf("%s: %v", e.Error.Message, e.Error.Errors)
+		if res.IsError() || e.Error.Code != 0 {
+			return nil, fmt.Errorf("google drive status code: %d", res.StatusCode())
+		}
+		return res.Body(), nil
 	}
-	return res.Body(), nil
 }
 
 func (d *GoogleDrive) getFiles(id string) ([]File, error) {
@@ -273,7 +252,10 @@ func (d *GoogleDrive) getFiles(id string) ([]File, error) {
 
 		// Batch get target file info (only for file shortcuts)
 		if len(shortcutTargetIds) > 0 {
-			targetFiles := d.batchGetTargetFilesInfo(shortcutTargetIds)
+			targetFiles, err := d.batchGetTargetFilesInfo(shortcutTargetIds)
+			if err != nil {
+				return nil, err
+			}
 			// Update shortcut file info
 			for j, targetId := range shortcutTargetIds {
 				if targetFile, exists := targetFiles[targetId]; exists {
@@ -316,20 +298,23 @@ func (d *GoogleDrive) getTargetFileInfo(targetId string) (File, error) {
 }
 
 // batchGetTargetFilesInfo batch gets target file info, sequential processing to avoid concurrency complexity
-func (d *GoogleDrive) batchGetTargetFilesInfo(targetIds []string) map[string]File {
+func (d *GoogleDrive) batchGetTargetFilesInfo(targetIds []string) (map[string]File, error) {
 	if len(targetIds) == 0 {
-		return make(map[string]File)
+		return make(map[string]File), nil
 	}
 
 	result := make(map[string]File)
 	// Sequential processing to avoid concurrency complexity
 	for _, targetId := range targetIds {
 		file, err := d.getTargetFileInfo(targetId)
+		if errs.AuthCode(err) != "" {
+			return nil, err
+		}
 		if err == nil {
 			result[targetId] = file
 		}
 	}
-	return result
+	return result, nil
 }
 
 func (d *GoogleDrive) chunkUpload(ctx context.Context, file model.FileStreamer, url string, up driver.UpdateProgress) error {
@@ -351,14 +336,16 @@ func (d *GoogleDrive) chunkUpload(ctx context.Context, file model.FileStreamer, 
 			return err
 		}
 		limitedReader := driver.NewLimitedUploadStream(ctx, reader)
+		refreshed := false
 		err = retry.Do(func() error {
+			access, gen := d.auth.Token(&d.AccessToken)
 			reader.Seek(0, io.SeekStart)
 			req, err := http.NewRequestWithContext(ctx, http.MethodPut, url, limitedReader)
 			if err != nil {
 				return err
 			}
 			req.Header = map[string][]string{
-				"Authorization":  {"Bearer " + d.AccessToken},
+				"Authorization":  {"Bearer " + access},
 				"Content-Length": {strconv.FormatInt(chunkSize, 10)},
 				"Content-Range":  {fmt.Sprintf("bytes %d-%d/%d", offset, offset+chunkSize-1, file.GetSize())},
 			}
@@ -370,19 +357,29 @@ func (d *GoogleDrive) chunkUpload(ctx context.Context, file model.FileStreamer, 
 			bytes, _ := io.ReadAll(res.Body)
 			var e Error
 			utils.Json.Unmarshal(bytes, &e)
-			if e.Error.Code != 0 {
-				if e.Error.Code == 401 {
-					err = d.refreshToken()
-					if err != nil {
-						return err
-					}
+			if res.StatusCode == 404 {
+				return retry.Unrecoverable(errs.ObjectNotFound)
+			}
+			if res.StatusCode == 429 || e.isLimited() {
+				return retry.Unrecoverable(&errs.RateLimitError{RetryAfter: errs.SafeRetryAfter(res.Header.Get("Retry-After"))})
+			}
+			if res.StatusCode == 401 || e.Error.Code == 401 {
+				if refreshed {
+					return retry.Unrecoverable(errs.Unauthorized)
 				}
-				return fmt.Errorf("%s: %v", e.Error.Message, e.Error.Errors)
+				if err = d.refresh(gen); err != nil {
+					return retry.Unrecoverable(err)
+				}
+				refreshed = true
+				return errs.Unauthorized
+			}
+			if res.StatusCode >= 400 || e.Error.Code != 0 {
+				return fmt.Errorf("google drive status code: %d", res.StatusCode)
 			}
 			up(float64(offset+chunkSize) / float64(file.GetSize()) * 100)
 			return nil
 		},
-			retry.Context(ctx),
+			retry.LastErrorOnly(true), retry.Context(ctx),
 			retry.Attempts(3),
 			retry.DelayType(retry.BackOffDelay),
 			retry.Delay(time.Second))
@@ -408,4 +405,16 @@ func (d *GoogleDrive) getAbout(ctx context.Context) (*AboutResp, error) {
 		return nil, err
 	}
 	return &resp, nil
+}
+
+func (e Error) isLimited() bool {
+	if e.Error.Code == 429 || errs.ResourceLimit(0, e.Error.Message) {
+		return true
+	}
+	for _, detail := range e.Error.Errors {
+		if errs.ResourceLimit(0, detail.Reason, detail.Message) {
+			return true
+		}
+	}
+	return false
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	streamPkg "github.com/OpenListTeam/OpenList/v4/internal/stream"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/avast/retry-go"
@@ -20,6 +21,7 @@ import (
 
 type QuarkOrUC struct {
 	model.Storage
+	auth op.AuthGate
 	Addition
 	config driver.Config
 	conf   Conf
@@ -203,7 +205,7 @@ func (d *QuarkOrUC) Put(ctx context.Context, dstDir model.Obj, stream model.File
 			md5s = append(md5s, m)
 			return nil
 		},
-			retry.Context(ctx),
+			retry.Context(ctx), retry.LastErrorOnly(true), retry.RetryIf(func(err error) bool { return errs.AuthCode(err) == "" }),
 			retry.Attempts(3),
 			retry.DelayType(retry.BackOffDelay),
 			retry.Delay(time.Second))

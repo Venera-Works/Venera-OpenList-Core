@@ -1,9 +1,12 @@
 package _115_open
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	stdpath "path"
 	"slices"
@@ -12,7 +15,6 @@ import (
 	"time"
 
 	sdk "github.com/OpenListTeam/115-sdk-go"
-	"github.com/OpenListTeam/OpenList/v4/cmd/flags"
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
@@ -28,7 +30,7 @@ import (
 type Open115 struct {
 	model.Storage
 	Addition
-	client     *sdk.Client
+	auth       op.AuthGate
 	limiter    *rate.Limiter
 	parentPath string
 }
@@ -45,7 +47,7 @@ func (embedded115Transport) RoundTrip(request *http.Request) (*http.Response, er
 	response, err := transport.RoundTrip(request)
 	if err == nil && response.StatusCode == http.StatusTooManyRequests {
 		defer response.Body.Close()
-		return nil, &errs.RateLimitError{RetryAfter: response.Header.Get("Retry-After")}
+		return nil, &errs.RateLimitError{RetryAfter: errs.SafeRetryAfter(response.Header.Get("Retry-After"))}
 	}
 	return response, err
 }
@@ -57,42 +59,162 @@ func (d *Open115) GetAddition() driver.Additional {
 	return &d.Addition
 }
 
-// onTokenRefreshed 保留响应中缺失的令牌，并持久化轮换后的有效令牌对。
-// SDK 会先覆盖内部状态再调用此回调，因此也必须恢复客户端中被清空的令牌。
-func (d *Open115) onTokenRefreshed(accessToken, refreshToken string) {
-	if accessToken != "" {
-		d.Addition.AccessToken = accessToken
+// SDK v0.2.6 mutates both tokens before calling its callback. Give each
+// call its own client and intercept the exchange before it hits the wire.
+func (d *Open115) client() *sdk.Client      { return d.newClient(false) }
+func (d *Open115) writeClient() *sdk.Client { return d.newClient(true) }
+func (d *Open115) newClient(write bool) *sdk.Client {
+	var access, refresh string
+	gen := d.auth.Snapshot(func() { access, refresh = d.AccessToken, d.RefreshToken })
+	var transport http.RoundTripper = http.DefaultTransport
+	if conf.Embedded {
+		transport = embedded115Transport{}
 	}
-	if refreshToken != "" {
-		d.Addition.RefreshToken = refreshToken
+	client := &http.Client{Transport: &grantTransport{d: d, generation: gen, transport: transport, write: write}, Timeout: base.DefaultTimeout}
+	if write {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	}
-	if d.client != nil {
-		d.client.SetAccessToken(d.Addition.AccessToken)
-		d.client.SetRefreshToken(d.Addition.RefreshToken)
+	return sdk.New(sdk.WithAccessToken(access), sdk.WithRefreshToken(refresh)).SetHttpClient(client)
+}
+
+type grantTransport struct {
+	write      bool
+	d          *Open115
+	generation uint64
+	transport  http.RoundTripper
+}
+
+func (t *grantTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme+"://"+req.URL.Host+req.URL.Path != sdk.ApiRefreshToken {
+		res, err := t.transport.RoundTrip(req)
+		if err != nil {
+			return nil, err
+		}
+		if failure := errs.ResourceStatus(res.StatusCode, res.Header); failure != nil {
+			_ = res.Body.Close()
+			return nil, failure
+		}
+		// The SDK drops the headers on a business-code failure. Only inspect
+		// a bounded prefix when a server actually supplied a cooldown.
+		if errs.SafeRetryAfter(res.Header.Get("Retry-After")) != "" {
+			prefix, err := io.ReadAll(io.LimitReader(res.Body, 64<<10))
+			if err != nil {
+				_ = res.Body.Close()
+				return nil, err
+			}
+			var reply sdk.Error
+			if json.Unmarshal(prefix, &reply) == nil && reply.Code != 0 && errs.ResourceLimit(int(reply.Code), reply.Message) {
+				_ = res.Body.Close()
+				return nil, errs.RateLimited(res.Header)
+			}
+			res.Body = struct {
+				io.Reader
+				io.Closer
+			}{io.MultiReader(bytes.NewReader(prefix), res.Body), res.Body}
+		}
+		return res, nil
 	}
-	op.MustSaveDriverStorage(d)
+	sent := false
+	defer func() {
+		if !sent && req.Body != nil {
+			_ = req.Body.Close()
+		}
+	}()
+	d := t.d
+	err := d.auth.Refresh(d, t.generation, func() (func(), error) {
+		if strings.TrimSpace(d.RefreshToken) == "" {
+			return nil, errs.Unauthorized
+		}
+		if err := op.BeginExchange(req.Context(), d); err != nil {
+			return nil, err
+		}
+		sent = true
+		res, err := t.transport.RoundTrip(req)
+		if err != nil {
+			var limit *errs.RateLimitError
+			if errors.As(err, &limit) {
+				return nil, limit
+			}
+			return nil, base.ExchangeError(err)
+		}
+		defer res.Body.Close()
+		body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+		if err != nil {
+			return nil, errs.RefreshUncertain
+		}
+		if err = base.TokenError(res.StatusCode, res.Header, body); err != nil {
+			if errors.Is(err, errs.AuthService) && (res.StatusCode >= 500 || !json.Valid(body)) {
+				return nil, &errs.UnconfirmedRenewal{}
+			}
+			return nil, err
+		}
+		var reply sdk.AuthResp[sdk.RefreshTokenResp]
+		if json.Unmarshal(body, &reply) != nil {
+			return nil, &errs.UnconfirmedRenewal{}
+		}
+		if reply.Code != 0 || reply.Errno != 0 {
+			return nil, errs.AuthService
+		}
+		apply, err := d.applyTokens(reply.Data)
+		if err != nil {
+			return nil, &errs.UnconfirmedRenewal{}
+		}
+		return apply, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	// SDK v0.2.6 retries the original call if and only if RefreshToken
+	// succeeds. The new pair is already committed. Do not let it reissue
+	// a mutation, including creation of an upload session.
+	if t.write {
+		return nil, errs.Unauthorized
+	}
+	var token sdk.RefreshTokenResp
+	d.auth.Snapshot(func() { token.AccessToken, token.RefreshToken = d.AccessToken, d.RefreshToken })
+	body, err := json.Marshal(sdk.AuthResp[sdk.RefreshTokenResp]{Data: token})
+	if err != nil {
+		return nil, errs.AuthService
+	}
+	return &http.Response{StatusCode: http.StatusOK, Request: req,
+		Header: http.Header{"Content-Type": {"application/json"}},
+		Body:   io.NopCloser(bytes.NewReader(body))}, nil
+}
+
+func (d *Open115) applyTokens(token sdk.RefreshTokenResp) (func(), error) {
+	if strings.TrimSpace(token.AccessToken) == "" {
+		token.AccessToken = ""
+	}
+	if strings.TrimSpace(token.RefreshToken) == "" {
+		token.RefreshToken = ""
+	}
+	if token.AccessToken == "" && token.RefreshToken == "" {
+		return nil, errs.AuthService
+	}
+	return func() {
+		if token.AccessToken != "" {
+			d.AccessToken = token.AccessToken
+		}
+		if token.RefreshToken != "" {
+			d.RefreshToken = token.RefreshToken
+		}
+	}, nil
 }
 
 func (d *Open115) Init(ctx context.Context) error {
 	if d.Addition.AccessToken == "" && d.Addition.RefreshToken == "" {
 		return errors.New("access token or refresh token is required")
 	}
-	d.client = sdk.New(sdk.WithRefreshToken(d.Addition.RefreshToken),
-		sdk.WithAccessToken(d.Addition.AccessToken),
-		sdk.WithOnRefreshToken(d.onTokenRefreshed))
-	if conf.Embedded {
-		d.client.SetHttpClient(&http.Client{Transport: embedded115Transport{}})
-	}
-	if flags.Debug || flags.Dev {
-		d.client.SetDebug(true)
-	}
 	if d.Addition.AccessToken == "" {
 		// 仅配置 refresh token 时先刷新，避免 SDK 先发送未认证请求。
-		if _, err := d.client.RefreshToken(ctx); err != nil {
+		if _, err := d.client().RefreshToken(ctx); err != nil {
 			return err
 		}
+		if d.AccessToken == "" {
+			return errs.AuthService
+		}
 	}
-	_, err := d.client.UserInfo(ctx)
+	_, err := d.client().UserInfo(ctx)
 	if err != nil {
 		return err
 	}
@@ -108,7 +230,7 @@ func (d *Open115) Init(ctx context.Context) error {
 	// add parent path
 	d.parentPath = "/"
 	if d.GetRootId() != d.Config().DefaultRoot {
-		folderInfo, err := d.client.GetFolderInfo(ctx, d.GetRootId())
+		folderInfo, err := d.client().GetFolderInfo(ctx, d.GetRootId())
 		if err != nil {
 			return err
 		}
@@ -149,7 +271,7 @@ func (d *Open115) List(ctx context.Context, dir model.Obj, args model.ListArgs) 
 		if err := d.WaitLimit(ctx); err != nil {
 			return nil, err
 		}
-		resp, err := d.client.GetFiles(ctx, &sdk.GetFilesReq{
+		resp, err := d.client().GetFiles(ctx, &sdk.GetFilesReq{
 			CID:    dir.GetID(),
 			Limit:  pageSize,
 			Offset: offset,
@@ -189,7 +311,7 @@ func (d *Open115) Link(ctx context.Context, file model.Obj, args model.LinkArgs)
 		return nil, fmt.Errorf("can't convert obj")
 	}
 	pc := obj.Pc
-	resp, err := d.client.DownURL(ctx, pc, ua)
+	resp, err := d.client().DownURL(ctx, pc, ua)
 	if err != nil {
 		return nil, err
 	}
@@ -210,7 +332,7 @@ func (d *Open115) Get(ctx context.Context, path string) (model.Obj, error) {
 		return nil, err
 	}
 	path = stdpath.Join(d.parentPath, path)
-	resp, err := d.client.GetFolderInfoByPath(ctx, path)
+	resp, err := d.client().GetFolderInfoByPath(ctx, path)
 	if err != nil {
 		if errors.Is(err, sdk.ErrObjectNotFound) {
 			return d.getFromParent(ctx, path, "")
@@ -242,7 +364,7 @@ func (d *Open115) getFromParent(ctx context.Context, path, id string) (model.Obj
 		if err := d.WaitLimit(ctx); err != nil {
 			return nil, err
 		}
-		parentInfo, err := d.client.GetFolderInfoByPath(ctx, parent)
+		parentInfo, err := d.client().GetFolderInfoByPath(ctx, parent)
 		if err != nil {
 			if !errors.Is(err, sdk.ErrObjectNotFound) {
 				return nil, err
@@ -272,7 +394,7 @@ func (d *Open115) MakeDir(ctx context.Context, parentDir model.Obj, dirName stri
 	if err := d.WaitLimit(ctx); err != nil {
 		return nil, err
 	}
-	resp, err := d.client.Mkdir(ctx, parentDir.GetID(), dirName)
+	resp, err := d.writeClient().Mkdir(ctx, parentDir.GetID(), dirName)
 	if err != nil {
 		return nil, err
 	}
@@ -291,7 +413,7 @@ func (d *Open115) Move(ctx context.Context, srcObj, dstDir model.Obj) error {
 	if err := d.WaitLimit(ctx); err != nil {
 		return err
 	}
-	_, err := d.client.Move(ctx, &sdk.MoveReq{
+	_, err := d.writeClient().Move(ctx, &sdk.MoveReq{
 		FileIDs: srcObj.GetID(),
 		ToCid:   dstDir.GetID(),
 	})
@@ -302,7 +424,7 @@ func (d *Open115) Rename(ctx context.Context, srcObj model.Obj, newName string) 
 	if err := d.WaitLimit(ctx); err != nil {
 		return nil, err
 	}
-	_, err := d.client.UpdateFile(ctx, &sdk.UpdateFileReq{
+	_, err := d.writeClient().UpdateFile(ctx, &sdk.UpdateFileReq{
 		FileID:   srcObj.GetID(),
 		FileName: newName,
 	})
@@ -321,7 +443,7 @@ func (d *Open115) Copy(ctx context.Context, srcObj, dstDir model.Obj) error {
 	if err := d.WaitLimit(ctx); err != nil {
 		return err
 	}
-	_, err := d.client.Copy(ctx, &sdk.CopyReq{
+	_, err := d.writeClient().Copy(ctx, &sdk.CopyReq{
 		PID:     dstDir.GetID(),
 		FileID:  srcObj.GetID(),
 		NoDupli: "1",
@@ -337,7 +459,7 @@ func (d *Open115) Remove(ctx context.Context, obj model.Obj) error {
 	if !ok {
 		return fmt.Errorf("can't convert obj")
 	}
-	_, err := d.client.DelFile(ctx, &sdk.DelFileReq{
+	_, err := d.writeClient().DelFile(ctx, &sdk.DelFileReq{
 		FileIDs:  _obj.GetID(),
 		ParentID: _obj.Pid,
 	})
@@ -373,7 +495,7 @@ func (d *Open115) Put(ctx context.Context, dstDir model.Obj, file model.FileStre
 		return err
 	}
 	// 1. Init
-	resp, err := d.client.UploadInit(ctx, &sdk.UploadInitReq{
+	resp, err := d.writeClient().UploadInit(ctx, &sdk.UploadInitReq{
 		FileName: file.GetName(),
 		FileSize: file.GetSize(),
 		Target:   dstDir.GetID(),
@@ -406,7 +528,7 @@ func (d *Open115) Put(ctx context.Context, dstDir model.Obj, file model.FileStre
 		if err != nil {
 			return err
 		}
-		resp, err = d.client.UploadInit(ctx, &sdk.UploadInitReq{
+		resp, err = d.writeClient().UploadInit(ctx, &sdk.UploadInitReq{
 			FileName: file.GetName(),
 			FileSize: file.GetSize(),
 			Target:   dstDir.GetID(),
@@ -424,7 +546,7 @@ func (d *Open115) Put(ctx context.Context, dstDir model.Obj, file model.FileStre
 		}
 	}
 	// 3. get upload token
-	tokenResp, err := d.client.UploadGetToken(ctx)
+	tokenResp, err := d.client().UploadGetToken(ctx)
 	if err != nil {
 		return err
 	}
@@ -437,15 +559,15 @@ func (d *Open115) Put(ctx context.Context, dstDir model.Obj, file model.FileStre
 }
 
 func (d *Open115) OfflineDownload(ctx context.Context, uris []string, dstDir model.Obj) ([]string, error) {
-	return d.client.AddOfflineTaskURIs(ctx, uris, dstDir.GetID())
+	return d.writeClient().AddOfflineTaskURIs(ctx, uris, dstDir.GetID())
 }
 
 func (d *Open115) DeleteOfflineTask(ctx context.Context, infoHash string, deleteFiles bool) error {
-	return d.client.DeleteOfflineTask(ctx, infoHash, deleteFiles)
+	return d.writeClient().DeleteOfflineTask(ctx, infoHash, deleteFiles)
 }
 
 func (d *Open115) OfflineList(ctx context.Context) (*sdk.OfflineTaskListResp, error) {
-	resp, err := d.client.OfflineTaskList(ctx, 1)
+	resp, err := d.client().OfflineTaskList(ctx, 1)
 	if err != nil {
 		return nil, err
 	}
@@ -453,7 +575,7 @@ func (d *Open115) OfflineList(ctx context.Context) (*sdk.OfflineTaskListResp, er
 }
 
 func (d *Open115) GetDetails(ctx context.Context) (*model.StorageDetails, error) {
-	userInfo, err := d.client.UserInfo(ctx)
+	userInfo, err := d.client().UserInfo(ctx)
 	if err != nil {
 		return nil, err
 	}

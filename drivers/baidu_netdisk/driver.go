@@ -22,6 +22,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/net"
+	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/pkg/errgroup"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/avast/retry-go"
@@ -30,6 +31,7 @@ import (
 
 type BaiduNetdisk struct {
 	model.Storage
+	auth op.AuthGate
 	Addition
 
 	uploadThread int
@@ -58,10 +60,10 @@ func (d *BaiduNetdisk) Init(ctx context.Context) error {
 		d.UploadAPI = UPLOAD_FALLBACK_API
 	}
 
-	res, err := d.get("/xpan/nas", map[string]string{
+	res, err := d.getContext(ctx, "/xpan/nas", map[string]string{
 		"method": "uinfo",
 	}, nil)
-	log.Debugf("[baidu_netdisk] get uinfo: %s", string(res))
+
 	if err != nil {
 		return err
 	}
@@ -74,7 +76,7 @@ func (d *BaiduNetdisk) Drop(ctx context.Context) error {
 }
 
 func (d *BaiduNetdisk) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([]model.Obj, error) {
-	files, err := d.getFiles(dir.GetPath())
+	files, err := d.getFiles(ctx, dir.GetPath())
 	if err != nil {
 		return nil, err
 	}
@@ -86,11 +88,11 @@ func (d *BaiduNetdisk) List(ctx context.Context, dir model.Obj, args model.ListA
 func (d *BaiduNetdisk) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (*model.Link, error) {
 	switch d.DownloadAPI {
 	case "crack":
-		return d.linkCrack(file, args)
+		return d.linkCrack(ctx, file, args)
 	case "crack_video":
-		return d.linkCrackVideo(file, args)
+		return d.linkCrackVideo(ctx, file, args)
 	}
-	return d.linkOfficial(file, args)
+	return d.linkOfficial(ctx, file, args)
 }
 
 func (d *BaiduNetdisk) MakeDir(ctx context.Context, parentDir model.Obj, dirName string) (model.Obj, error) {
@@ -197,6 +199,8 @@ func (d *BaiduNetdisk) Put(ctx context.Context, dstDir model.Obj, stream model.F
 	// rapid upload
 	if newObj, err := d.PutRapid(ctx, dstDir, stream); err == nil {
 		return newObj, nil
+	} else if errs.AuthCode(err) != "" || errors.Is(err, errs.PermissionDenied) {
+		return nil, err
 	}
 
 	var (
@@ -273,7 +277,7 @@ func (d *BaiduNetdisk) Put(ctx context.Context, dstDir model.Obj, stream model.F
 	ctime := stream.CreateTime().Unix()
 
 	// step.1 尝试读取已保存进度
-	precreateResp, ok := base.GetUploadProgress[*PrecreateResp](d, d.AccessToken, contentMd5)
+	precreateResp, ok := base.GetUploadProgress[*PrecreateResp](d, d.auth.Access(&d.AccessToken), contentMd5)
 	if !ok {
 		// 没有进度，走预上传
 		precreateResp, err = d.precreate(ctx, path, streamSize, blockListStr, contentMd5, sliceMd5, ctime, mtime)
@@ -288,18 +292,16 @@ func (d *BaiduNetdisk) Put(ctx context.Context, dstDir model.Obj, stream model.F
 			return fileToObj(precreateResp.File), nil
 		}
 	}
-	ensureUploadURL := func() {
-		if precreateResp.UploadURL != "" {
-			return
-		}
-		precreateResp.UploadURL = d.getUploadUrl(path, precreateResp.Uploadid)
-	}
-
 	// step.2 上传分片
 uploadLoop:
 	for range 2 {
 		// 获取上传域名
-		ensureUploadURL()
+		if precreateResp.UploadURL == "" {
+			precreateResp.UploadURL, err = d.getUploadUrl(path, precreateResp.Uploadid)
+			if err != nil {
+				return nil, err
+			}
+		}
 		// 并发上传
 		threadG, upCtx := errgroup.NewGroupWithContext(ctx, d.uploadThread,
 			retry.Attempts(UPLOAD_RETRY_COUNT),
@@ -307,7 +309,7 @@ uploadLoop:
 			retry.MaxDelay(UPLOAD_RETRY_MAX_WAIT_TIME),
 			retry.DelayType(retry.BackOffDelay),
 			retry.RetryIf(func(err error) bool {
-				return !errors.Is(err, ErrUploadIDExpired)
+				return !errors.Is(err, ErrUploadIDExpired) && !errors.Is(err, errs.ObjectNotFound) && errs.AuthCode(err) == "" && !errors.Is(err, errs.PermissionDenied)
 			}),
 			retry.LastErrorOnly(true))
 
@@ -326,16 +328,16 @@ uploadLoop:
 				size = lastBlockSize
 			}
 			threadG.Go(func(ctx context.Context) error {
+				access, generation := d.auth.Token(&d.AccessToken)
 				params := map[string]string{
-					"method":       "upload",
-					"access_token": d.AccessToken,
-					"type":         "tmpfile",
-					"path":         path,
-					"uploadid":     precreateResp.Uploadid,
-					"partseq":      strconv.Itoa(partseq),
+					"method": "upload", "access_token": access,
+					"type":     "tmpfile",
+					"path":     path,
+					"uploadid": precreateResp.Uploadid,
+					"partseq":  strconv.Itoa(partseq),
 				}
 				section := io.NewSectionReader(cache, offset, size)
-				err := d.uploadSlice(ctx, precreateResp.UploadURL, params, stream.GetName(), section)
+				err := d.uploadSlice(ctx, precreateResp.UploadURL, params, stream.GetName(), section, generation)
 				if err != nil {
 					return err
 				}
@@ -353,7 +355,7 @@ uploadLoop:
 
 		// 保存进度（所有错误都会保存）
 		precreateResp.BlockList = utils.SliceFilter(precreateResp.BlockList, func(s int) bool { return s >= 0 })
-		base.SaveUploadProgress(d, precreateResp, d.AccessToken, contentMd5)
+		base.SaveUploadProgress(d, precreateResp, d.auth.Access(&d.AccessToken), contentMd5)
 
 		if errors.Is(err, context.Canceled) {
 			return nil, err
@@ -371,7 +373,7 @@ uploadLoop:
 			precreateResp = newPre
 			precreateResp.UploadURL = ""
 			// 覆盖掉旧的进度
-			base.SaveUploadProgress(d, precreateResp, d.AccessToken, contentMd5)
+			base.SaveUploadProgress(d, precreateResp, d.auth.Access(&d.AccessToken), contentMd5)
 			continue uploadLoop
 		}
 		return nil, err
@@ -388,7 +390,7 @@ uploadLoop:
 	newFile.Ctime = ctime
 	newFile.Mtime = mtime
 	// 上传成功清理进度
-	base.SaveUploadProgress(d, nil, d.AccessToken, contentMd5)
+	base.SaveUploadProgress(d, nil, d.auth.Access(&d.AccessToken), contentMd5)
 	return fileToObj(newFile), nil
 }
 
@@ -427,7 +429,7 @@ func (d *BaiduNetdisk) precreate(ctx context.Context, path string, streamSize in
 	return &precreateResp, nil
 }
 
-func (d *BaiduNetdisk) uploadSlice(ctx context.Context, uploadUrl string, params map[string]string, fileName string, file *io.SectionReader) error {
+func (d *BaiduNetdisk) uploadSlice(ctx context.Context, uploadUrl string, params map[string]string, fileName string, file *io.SectionReader, generation uint64) error {
 	b := bytes.NewBuffer(make([]byte, 0, bytes.MinRead))
 	mw := multipart.NewWriter(b)
 	_, err := mw.CreateFormFile("file", fileName)
@@ -473,7 +475,9 @@ func (d *BaiduNetdisk) uploadSlice(ctx context.Context, uploadUrl string, params
 	}
 	body := b.Bytes()
 	respStr := string(body)
-	log.Debugln(respStr)
+	if failure := errs.ResourceStatus(resp.StatusCode, resp.Header); failure != nil {
+		return failure
+	}
 	lower := strings.ToLower(respStr)
 	// 合并 uploadid 过期检测逻辑
 	if strings.Contains(lower, "uploadid") &&
@@ -483,8 +487,27 @@ func (d *BaiduNetdisk) uploadSlice(ctx context.Context, uploadUrl string, params
 
 	errCode := utils.Json.Get(body, "error_code").ToInt()
 	errNo := utils.Json.Get(body, "errno").ToInt()
-	if errCode != 0 || errNo != 0 {
-		return errs.NewErr(errs.StreamIncomplete, "error uploading to baidu, response=%s", respStr)
+	if errNo == 0 {
+		errNo = errCode
+	}
+	switch errNo {
+	case 31034, 20012:
+		return errs.RateLimited(resp.Header)
+	case 20017:
+		if err := d.auth.Refresh(d, generation, func() (func(), error) { return nil, errs.InvalidGrant }); err != nil {
+			return err
+		}
+		return errs.Unauthorized
+	case -6:
+		return errs.PermissionDenied
+	case 111, 20016:
+		if err := d.refresh(ctx, generation); err != nil {
+			return err
+		}
+		return errs.Unauthorized
+	}
+	if errNo != 0 || resp.StatusCode >= 400 {
+		return errs.NewErr(errs.StreamIncomplete, "baidu upload errno: %d", errNo)
 	}
 	return nil
 }

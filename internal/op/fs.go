@@ -48,7 +48,7 @@ func list(ctx context.Context, storage driver.Driver, path string, args model.Li
 		}
 	}
 
-	objs, err, _ := listG.Do(key, func() ([]model.Obj, error) {
+	objs, err, _ := listG.Do(readFlightKey(ctx, key), func() ([]model.Obj, error) {
 		dir, err := GetUnwrap(ctx, storage, path)
 		if err != nil {
 			return nil, errors.WithMessage(err, "failed get dir")
@@ -278,7 +278,7 @@ func Link(ctx context.Context, storage driver.Driver, path string, args model.Li
 		return ol, nil
 	}
 	for {
-		ol, err, _ := linkG.Do(key+"/"+typeKey, fn)
+		ol, err, _ := linkG.Do(readFlightKey(ctx, key+"/"+typeKey), fn)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -634,6 +634,9 @@ func Put(ctx context.Context, storage driver.Driver, dstDirPath string, file mod
 	tempName := file.GetName() + ".openlist_to_delete"
 	tempPath := stdpath.Join(dstDirPath, tempName)
 	fi, err := GetUnwrap(ctx, storage, dstPath)
+	if storage.GetStorage().EmbeddedWriter != nil && (errs.AuthCode(err) != "" || errors.Is(err, errs.PermissionDenied)) {
+		return err
+	}
 	if err == nil {
 		if fi.GetSize() == 0 {
 			err = Remove(ctx, storage, dstPath)

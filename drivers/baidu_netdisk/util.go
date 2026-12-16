@@ -16,131 +16,145 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
-	"github.com/avast/retry-go"
 	"github.com/go-resty/resty/v2"
 	log "github.com/sirupsen/logrus"
 )
 
 // do others that not defined in Driver interface
 
-func (d *BaiduNetdisk) refreshToken() error {
-	err := d._refreshToken()
-	if err != nil && errors.Is(err, errs.EmptyToken) {
-		err = d._refreshToken()
-	}
-	return err
-}
-
-func (d *BaiduNetdisk) _refreshToken() error {
-	// 使用在线API刷新Token，无需ClientID和ClientSecret
-	if d.UseOnlineAPI && len(d.APIAddress) > 0 {
-		u := d.APIAddress
-		var resp struct {
-			RefreshToken string `json:"refresh_token"`
-			AccessToken  string `json:"access_token"`
-			ErrorMessage string `json:"text"`
+func (d *BaiduNetdisk) refresh(ctx context.Context, generation uint64) error {
+	return d.auth.Refresh(d, generation, func() (func(), error) {
+		if strings.TrimSpace(d.RefreshToken) == "" {
+			return nil, errs.Unauthorized
 		}
-		_, err := base.RestyClient.R().
-			SetResult(&resp).
-			SetQueryParams(map[string]string{
-				"refresh_ui": d.RefreshToken,
-				"server_use": "true",
-				"driver_txt": "baiduyun_go",
-			}).
-			Get(u)
+		online := d.UseOnlineAPI && d.APIAddress != ""
+		if (online && !base.ValidRelay(d.APIAddress)) || (!online && (strings.TrimSpace(d.ClientID) == "" || strings.TrimSpace(d.ClientSecret) == "")) {
+			return nil, errs.ExchangeNotSent
+		}
+		if errs.DeferredBaiduRefresh(ctx) {
+			return nil, errs.RefreshRequired
+		}
+		if err := op.BeginExchange(ctx, d); err != nil {
+			return nil, err
+		}
+		var token base.Renewal
+		var err error
+		if online {
+			token, err = base.OnlineRenewContext(ctx, d.APIAddress, "baiduyun_go", d.RefreshToken)
+		} else {
+			token, err = base.DecodeRenewal(base.TokenRequest().SetContext(ctx).SetQueryParams(map[string]string{
+				"grant_type": "refresh_token", "refresh_token": d.RefreshToken,
+				"client_id": d.ClientID, "client_secret": d.ClientSecret,
+			}).Get("https://openapi.baidu.com/oauth/2.0/token"))
+		}
+		if errors.Is(err, errs.ExchangeNotSent) {
+			return nil, err
+		}
+		if errors.Is(err, errs.AuthService) || (err == nil && strings.TrimSpace(token.Refresh) == "") {
+			return nil, &errs.UnconfirmedRenewal{}
+		}
 		if err != nil {
-			return err
+			return nil, err
 		}
-		if resp.RefreshToken == "" || resp.AccessToken == "" {
-			if resp.ErrorMessage != "" {
-				return fmt.Errorf("failed to refresh token: %s", resp.ErrorMessage)
-			}
-			return fmt.Errorf("empty token returned from official API, a wrong refresh token may have been used")
-		}
-		d.AccessToken = resp.AccessToken
-		d.RefreshToken = resp.RefreshToken
-		op.MustSaveDriverStorage(d)
-		return nil
-	}
-	// 使用本地客户端的情况下检查是否为空
-	if d.ClientID == "" || d.ClientSecret == "" {
-		return fmt.Errorf("empty ClientID or ClientSecret")
-	}
-	// 走原有的刷新逻辑
-	u := "https://openapi.baidu.com/oauth/2.0/token"
-	var resp base.TokenResp
-	var e TokenErrResp
-	_, err := base.RestyClient.R().
-		SetResult(&resp).
-		SetError(&e).
-		SetQueryParams(map[string]string{
-			"grant_type":    "refresh_token",
-			"refresh_token": d.RefreshToken,
-			"client_id":     d.ClientID,
-			"client_secret": d.ClientSecret,
-		}).
-		Get(u)
-	if err != nil {
-		return err
-	}
-	if e.Error != "" {
-		return fmt.Errorf("%s : %s", e.Error, e.ErrorDescription)
-	}
-	if resp.RefreshToken == "" {
-		return errs.EmptyToken
-	}
-	d.AccessToken, d.RefreshToken = resp.AccessToken, resp.RefreshToken
-	op.MustSaveDriverStorage(d)
-	return nil
+		return func() { d.AccessToken, d.RefreshToken = token.Access, token.Refresh }, nil
+	})
 }
 
-func (d *BaiduNetdisk) request(furl string, method string, callback base.ReqCallback, resp interface{}) ([]byte, error) {
-	var result []byte
-	err := retry.Do(func() error {
-		req := base.RestyClient.R()
-		req.SetQueryParam("access_token", d.AccessToken)
+func (d *BaiduNetdisk) request(url, method string, callback base.ReqCallback, resp any) ([]byte, error) {
+	return d.requestContext(context.Background(), url, method, callback, resp)
+}
+
+func (d *BaiduNetdisk) requestContext(ctx context.Context, url, method string, callback base.ReqCallback, resp any) ([]byte, error) {
+	refreshed := false
+	for attempt := 0; ; attempt++ {
+		access, generation := d.auth.Token(&d.AccessToken)
+		if access == "" {
+			if err := d.refresh(ctx, generation); err != nil {
+				return nil, err
+			}
+			refreshed = true
+			access, generation = d.auth.Token(&d.AccessToken)
+		}
+		req := base.APIRequest(method).SetContext(ctx).SetQueryParam("access_token", access)
 		if callback != nil {
 			callback(req)
 		}
 		if resp != nil {
 			req.SetResult(resp)
 		}
-		res, err := req.Execute(method, furl)
+		res, err := req.Execute(method, url)
+		if res != nil {
+			if failure := errs.ResourceStatus(res.StatusCode(), res.Header()); failure != nil {
+				return nil, failure
+			}
+		}
 		if err != nil {
-			return err
+			return nil, err
 		}
-		log.Debugf("[baidu_netdisk] req: %s, resp: %s", furl, res.String())
+		if res.StatusCode() >= 500 || len(res.Body()) == 0 {
+			return nil, fmt.Errorf("baidu resource status code: %d", res.StatusCode())
+		}
 		errno := utils.Json.Get(res.Body(), "errno").ToInt()
-		if errno != 0 {
-			if utils.SliceContains([]int{111, -6, 20016, 20017}, errno) {
-				log.Info("[baidu_netdisk] refreshing baidu_netdisk token.")
-				err2 := d.refreshToken()
-				if err2 != nil {
-					return retry.Unrecoverable(err2)
-				}
-			}
-
-			if errno == 31023 && d.DownloadAPI == "crack_video" {
-				result = res.Body()
-				return nil
-			}
-
-			return fmt.Errorf("req: [%s] ,errno: %d, refer to https://pan.baidu.com/union/doc/", furl, errno)
+		if errno == 0 {
+			errno = utils.Json.Get(res.Body(), "error_code").ToInt()
 		}
-		result = res.Body()
-		return nil
-	},
-		retry.LastErrorOnly(true),
-		retry.Attempts(3),
-		retry.Delay(time.Second),
-		retry.DelayType(retry.BackOffDelay))
-	return result, err
+		switch errno {
+		case 31034, 20012:
+			// Preserve the bounded read retry when no delay was supplied.
+			limit := errs.RateLimited(res.Header())
+			if limit.RetryAfter != "" || attempt >= 2 || method != http.MethodGet {
+				return nil, limit
+			}
+		case 20017:
+			err := d.auth.Refresh(d, generation, func() (func(), error) { return nil, errs.InvalidGrant })
+			if err == nil && !refreshed && method == http.MethodGet {
+				refreshed = true
+				continue
+			}
+			if err == nil {
+				err = errs.Unauthorized
+			}
+			return nil, err
+		case -6:
+			return nil, errs.PermissionDenied
+		case 111, 20016:
+			if refreshed {
+				return nil, errs.Unauthorized
+			}
+			if err := d.refresh(ctx, generation); err != nil {
+				return nil, err
+			}
+			if method != http.MethodGet {
+				return nil, errs.Unauthorized
+			}
+			refreshed = true
+			continue
+		case 0:
+			if res.IsError() {
+				return nil, fmt.Errorf("status code: %d", res.StatusCode())
+			}
+			return res.Body(), nil
+		case 31023:
+			if d.DownloadAPI == "crack_video" {
+				return res.Body(), nil
+			}
+		}
+		if attempt >= 2 || method != http.MethodGet {
+			return nil, fmt.Errorf("baidu errno: %d", errno)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Second << attempt):
+		}
+	}
 }
 
-func (d *BaiduNetdisk) get(pathname string, params map[string]string, resp interface{}) ([]byte, error) {
-	return d.request("https://pan.baidu.com/rest/2.0"+pathname, http.MethodGet, func(req *resty.Request) {
-		req.SetQueryParams(params)
-	}, resp)
+func (d *BaiduNetdisk) get(path string, params map[string]string, resp any) ([]byte, error) {
+	return d.getContext(context.Background(), path, params, resp)
+}
+func (d *BaiduNetdisk) getContext(ctx context.Context, path string, params map[string]string, resp any) ([]byte, error) {
+	return d.requestContext(ctx, "https://pan.baidu.com/rest/2.0"+path, http.MethodGet, func(req *resty.Request) { req.SetQueryParams(params) }, resp)
 }
 
 func (d *BaiduNetdisk) postForm(pathname string, params map[string]string, form map[string]string, resp interface{}) ([]byte, error) {
@@ -150,7 +164,7 @@ func (d *BaiduNetdisk) postForm(pathname string, params map[string]string, form 
 	}, resp)
 }
 
-func (d *BaiduNetdisk) getFiles(dir string) ([]File, error) {
+func (d *BaiduNetdisk) getFiles(ctx context.Context, dir string) ([]File, error) {
 	start := 0
 	limit := 1000
 	params := map[string]string{
@@ -169,7 +183,7 @@ func (d *BaiduNetdisk) getFiles(dir string) ([]File, error) {
 		params["start"] = strconv.Itoa(start)
 		params["limit"] = strconv.Itoa(limit)
 		var resp ListResp
-		_, err := d.get("/xpan/file", params, &resp)
+		_, err := d.getContext(ctx, "/xpan/file", params, &resp)
 		if err != nil {
 			return nil, err
 		}
@@ -195,25 +209,32 @@ func (d *BaiduNetdisk) getFiles(dir string) ([]File, error) {
 	return res, nil
 }
 
-func (d *BaiduNetdisk) linkOfficial(file model.Obj, _ model.LinkArgs) (*model.Link, error) {
+func (d *BaiduNetdisk) linkOfficial(ctx context.Context, file model.Obj, _ model.LinkArgs) (*model.Link, error) {
 	var resp DownloadResp
 	params := map[string]string{
 		"method": "filemetas",
 		"fsids":  fmt.Sprintf("[%s]", file.GetID()),
 		"dlink":  "1",
 	}
-	_, err := d.get("/xpan/multimedia", params, &resp)
+	_, err := d.getContext(ctx, "/xpan/multimedia", params, &resp)
 	if err != nil {
 		return nil, err
 	}
-	u := fmt.Sprintf("%s&access_token=%s", resp.List[0].Dlink, d.AccessToken)
-	res, err := base.NoRedirectClient.R().SetHeader("User-Agent", "pan.baidu.com").Head(u)
+	if len(resp.List) == 0 {
+		return nil, errs.AuthService
+	}
+	u := fmt.Sprintf("%s&access_token=%s", resp.List[0].Dlink, d.auth.Access(&d.AccessToken))
+	res, err := base.NoRedirectClient.R().SetContext(ctx).SetHeader("User-Agent", "pan.baidu.com").Head(u)
 	if err != nil {
 		return nil, err
 	}
-	// if res.StatusCode() == 302 {
+	if failure := errs.ResourceStatus(res.StatusCode(), res.Header()); failure != nil {
+		return nil, failure
+	}
 	u = res.Header().Get("location")
-	//}
+	if u == "" {
+		return nil, fmt.Errorf("baidu download status code: %d", res.StatusCode())
+	}
 
 	exp := time.Hour
 	return &model.Link{
@@ -225,7 +246,7 @@ func (d *BaiduNetdisk) linkOfficial(file model.Obj, _ model.LinkArgs) (*model.Li
 	}, nil
 }
 
-func (d *BaiduNetdisk) linkCrack(file model.Obj, _ model.LinkArgs) (*model.Link, error) {
+func (d *BaiduNetdisk) linkCrack(ctx context.Context, file model.Obj, _ model.LinkArgs) (*model.Link, error) {
 	var resp DownloadResp2
 	param := map[string]string{
 		"target": fmt.Sprintf("[\"%s\"]", file.GetPath()),
@@ -233,13 +254,16 @@ func (d *BaiduNetdisk) linkCrack(file model.Obj, _ model.LinkArgs) (*model.Link,
 		"web":    "5",
 		"origin": "dlna",
 	}
-	_, err := d.request("https://pan.baidu.com/api/filemetas", http.MethodGet, func(req *resty.Request) {
+	_, err := d.requestContext(ctx, "https://pan.baidu.com/api/filemetas", http.MethodGet, func(req *resty.Request) {
 		req.SetQueryParams(param)
 	}, &resp)
 	if err != nil {
 		return nil, err
 	}
 
+	if len(resp.Info) == 0 {
+		return nil, errs.AuthService
+	}
 	return &model.Link{
 		URL: resp.Info[0].Dlink,
 		Header: http.Header{
@@ -248,7 +272,7 @@ func (d *BaiduNetdisk) linkCrack(file model.Obj, _ model.LinkArgs) (*model.Link,
 	}, nil
 }
 
-func (d *BaiduNetdisk) linkCrackVideo(file model.Obj, _ model.LinkArgs) (*model.Link, error) {
+func (d *BaiduNetdisk) linkCrackVideo(ctx context.Context, file model.Obj, _ model.LinkArgs) (*model.Link, error) {
 	param := map[string]string{
 		"type":       "VideoURL",
 		"path":       file.GetPath(),
@@ -261,7 +285,7 @@ func (d *BaiduNetdisk) linkCrackVideo(file model.Obj, _ model.LinkArgs) (*model.
 		"media":      "1",
 		"origin":     "dlna",
 	}
-	resp, err := d.request("https://pan.baidu.com/api/mediainfo", http.MethodGet, func(req *resty.Request) {
+	resp, err := d.requestContext(ctx, "https://pan.baidu.com/api/mediainfo", http.MethodGet, func(req *resty.Request) {
 		req.SetQueryParams(param)
 	}, nil)
 	if err != nil {
@@ -389,7 +413,7 @@ func (d *BaiduNetdisk) getSliceSize(filesize int64) int64 {
 
 func (d *BaiduNetdisk) quota(ctx context.Context) (model.DiskUsage, error) {
 	var resp QuotaResp
-	_, err := d.request("https://pan.baidu.com/api/quota", http.MethodGet, func(req *resty.Request) {
+	_, err := d.requestContext(ctx, "https://pan.baidu.com/api/quota", http.MethodGet, func(req *resty.Request) {
 		req.SetContext(ctx)
 	}, &resp)
 	if err != nil {
@@ -400,16 +424,18 @@ func (d *BaiduNetdisk) quota(ctx context.Context) (model.DiskUsage, error) {
 
 // getUploadUrl 从开放平台获取上传域名/地址，并发请求会被合并，结果会在 uploadid 生命周期内复用。
 // 如果获取失败，则返回 Upload API设置项。
-func (d *BaiduNetdisk) getUploadUrl(path, uploadId string) string {
-	if !d.UseDynamicUploadAPI || uploadId == "" {
-		return d.UploadAPI
+func (d *BaiduNetdisk) getUploadUrl(path, uploadID string) (string, error) {
+	if !d.UseDynamicUploadAPI || uploadID == "" {
+		return d.UploadAPI, nil
 	}
-
-	uploadUrl, err := d.requestForUploadUrl(path, uploadId)
+	url, err := d.requestForUploadUrl(path, uploadID)
+	if errs.AuthCode(err) != "" || errors.Is(err, errs.PermissionDenied) {
+		return "", err
+	}
 	if err != nil {
-		return d.UploadAPI
+		return d.UploadAPI, nil
 	}
-	return uploadUrl
+	return url, nil
 }
 
 // requestForUploadUrl 请求获取上传地址。

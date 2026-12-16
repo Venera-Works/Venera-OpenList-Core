@@ -5,7 +5,15 @@ import (
 	"time"
 )
 
+// EmbeddedWriter belongs to one mount generation. It is never serialized
+// or installed by the server.
+type EmbeddedWriter interface {
+	SaveStorage(Storage, bool, error) error
+}
+
 type Storage struct {
+	EmbeddedWriter EmbeddedWriter `gorm:"-" json:"-"`
+
 	ID                  uint      `json:"id" gorm:"primaryKey"`                        // unique key
 	MountPath           string    `json:"mount_path" gorm:"unique" binding:"required"` // must be standardized
 	Order               int       `json:"order"`                                       // use to sort
