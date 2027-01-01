@@ -33,7 +33,8 @@ Android 使用项目已有的 CGO SQLite 驱动，避免旧版纯 Go libc 发起
 
 `initialize` 的 `organization_protocol: 1` 和 `organization_drivers` 分别声明协议版本与各驱动的 `move`、`create` 能力。客户端遇到缺失或未知协议时禁用整理写入。普通 `writeText`、上传和删除不提供这些保证，不能用于降级。
 
-- 两种整理 RPC 均须传入 `organization_protocol: 1`、`accountId`、`taskId` 和账号下的绝对文件路径 `path`。目标父目录须已存在。内核在同账号内串行处理整理写入，实时检查目标并在服务端拒绝重名。
-- `moveForOrganization` 还需要 `destination` 和来自预览时 `list` 或 `stat` 的 `organizationVersion`（传为 `sourceVersion`）。内核重新核对源文件后一次请求完成改名和移动，确认后返回 `moved: true`。OneDrive 使用 `If-Match`。百度网盘只能在发起操作前核对文件 ID、大小和修改时间，无法排除复核后其他客户端同时替换源文件的情况。
-- `createOrganizationText` 传入 `content`，成功时返回 `created: true`。百度网盘仅接受非空且不超过 4 MiB 的文本。OneDrive 使用冲突策略 `fail`，百度网盘预创建和合并均使用 `rtype=0`。
-- 其余驱动未声明整理写入能力。写入遇到超时、取消或缺少明确回执时应重新扫描确认结果，不应自动重试或删除文件。
+- 整理 RPC 传入 `organization_protocol: 1`、`accountId`、`taskId` 和账号下的绝对路径 `path`。同一账号的整理操作串行执行。移动和创建前须确保父目录存在。
+- 115 Open、123 Open、Quark 和 GoogleDrive 额外声明 `idDirectories: true`。使用 `listForOrganization` 从挂载根目录按 ID 逐级列出完整目录，使用 `mkdirForOrganization` 逐级建目录。遇到重名路径必须停止。标记 `organizationBlocked` 的项目仅参与名称冲突检查，不能移动或进入 Google Drive 快捷方式的目标。
+- `moveForOrganization` 需要 `destination` 和预览时的 `organizationVersion`（传为 `sourceVersion`），成功返回 `moved: true`。ID 网盘只接受整理列表的版本，按文件 ID、名称、大小和可用摘要复核结果。Google Drive 一次更新名称和父目录。115、123 和夸克跨目录改名可能分两步执行，每步均需核实。百度和 OneDrive 仍从 `list` 或 `stat` 获取版本，OneDrive 使用 `If-Match`。
+- `createOrganizationText` 传入 `content`，成功返回 `created: true`。四个 ID 网盘只新建不超过 1 MiB 的 JSON 元数据。115、123 和夸克先上传随机临时文件再改名，Google Drive 直接创建新文件。百度网盘仅接受非空且不超过 4 MiB 的文本，预创建和合并均使用 `rtype=0`。OneDrive 使用冲突策略 `fail`。
+- 其他设备同时修改文件仍可能引起冲突，Google Drive 还允许同目录下的重名文件。超时、取消或回执无法核实时应停止并重新扫描。如错误附带 `organizationPath`，请核查该中间路径，避免自动重试或删除文件。

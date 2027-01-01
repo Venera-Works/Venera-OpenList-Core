@@ -22,12 +22,35 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-// do others that not defined in Driver interface
+type quarkAPI struct {
+	*QuarkOrUC
+	client *resty.Client
+	oss    *http.Client
+	// 仅整理流程使用独立的请求上下文、单次写入客户端和严格业务回执。
+	organization context.Context
+}
+
+func (d *QuarkOrUC) api() quarkAPI {
+	return quarkAPI{QuarkOrUC: d, client: base.RestyClient, oss: base.HttpClient}
+}
 
 func (d *QuarkOrUC) request(pathname string, method string, callback base.ReqCallback, resp interface{}) ([]byte, error) {
+	return d.api().request(pathname, method, callback, resp)
+}
+
+func (d quarkAPI) request(pathname string, method string, callback base.ReqCallback, resp interface{}) ([]byte, error) {
 	u := d.conf.api + pathname
 	current, gen := d.auth.Token(&d.Cookie)
-	req := base.RestyClient.R()
+	req := d.client.R()
+	if d.organization != nil {
+		if err := d.organization.Err(); err != nil {
+			return nil, err
+		}
+		if d.config.Name != "Quark" {
+			return nil, errs.NotSupport
+		}
+		req.SetContext(d.organization).ForceContentType("application/json")
+	}
 	req.SetHeaders(map[string]string{
 		"Cookie":  current,
 		"Accept":  "application/json, text/plain, */*",
@@ -62,7 +85,7 @@ func (d *QuarkOrUC) request(pathname string, method string, callback base.ReqCal
 		}
 	}
 	if next != current {
-		if err := d.auth.Refresh(d, gen, func() (func(), error) { return func() { d.Cookie = next }, nil }); err != nil {
+		if err := d.auth.Refresh(d.QuarkOrUC, gen, func() (func(), error) { return func() { d.Cookie = next }, nil }); err != nil {
 			return nil, err
 		}
 	}
@@ -80,6 +103,17 @@ func (d *QuarkOrUC) request(pathname string, method string, callback base.ReqCal
 	}
 	if e.Status >= 400 || e.Code != 0 {
 		return nil, errors.New(e.Message)
+	}
+	if d.organization != nil {
+		if !res.IsSuccess() {
+			return nil, fmt.Errorf("quark: HTTP %d", res.StatusCode())
+		}
+		if err := checkOrganizationResponse(res.Body()); err != nil {
+			return nil, err
+		}
+		if auth, ok := resp.(*UpAuthResp); ok && auth.Data.AuthKey == "" {
+			return nil, errors.New("quark: missing upload authorization")
+		}
 	}
 	return res.Body(), nil
 }
@@ -185,17 +219,17 @@ func (d *QuarkOrUC) getTranscodingLink(file model.Obj) (*model.Link, error) {
 	return nil, errors.New("no link found")
 }
 
-func (d *QuarkOrUC) upPre(file model.FileStreamer, parentId string) (UpPreResp, error) {
+func (d quarkAPI) upPre(name, mimeType string, size int64, parentId string) (UpPreResp, error) {
 	now := time.Now()
 	data := base.Json{
 		"ccp_hash_update": true,
 		"dir_name":        "",
-		"file_name":       file.GetName(),
-		"format_type":     file.GetMimetype(),
+		"file_name":       name,
+		"format_type":     mimeType,
 		"l_created_at":    now.UnixMilli(),
 		"l_updated_at":    now.UnixMilli(),
 		"pdir_fid":        parentId,
-		"size":            file.GetSize(),
+		"size":            size,
 		//"same_path_reuse": true,
 	}
 	var resp UpPreResp
@@ -205,21 +239,31 @@ func (d *QuarkOrUC) upPre(file model.FileStreamer, parentId string) (UpPreResp, 
 	return resp, err
 }
 
-func (d *QuarkOrUC) upHash(md5, sha1, taskId string) (bool, error) {
+func (d quarkAPI) upHash(md5, sha1, taskId string) (HashResp, error) {
 	data := base.Json{
 		"md5":     md5,
 		"sha1":    sha1,
 		"task_id": taskId,
 	}
-	log.Debugf("hash: %+v", data)
+	if d.organization == nil {
+		log.Debugf("hash: %+v", data)
+	}
 	var resp HashResp
 	_, err := d.request("/file/update/hash", http.MethodPost, func(req *resty.Request) {
 		req.SetBody(data)
 	}, &resp)
-	return resp.Data.Finish, err
+	return resp, err
 }
 
-func (d *QuarkOrUC) upPart(ctx context.Context, pre UpPreResp, mineType string, partNumber int, bytes io.Reader) (string, error) {
+func (d quarkAPI) uploadURL(pre UpPreResp) string {
+	host := pre.Data.UploadUrl
+	if d.organization == nil {
+		host = host[7:]
+	}
+	return fmt.Sprintf("https://%s.%s/%s", pre.Data.Bucket, host, pre.Data.ObjKey)
+}
+
+func (d quarkAPI) upPart(ctx context.Context, pre UpPreResp, mineType string, partNumber int, bytes io.Reader) (string, error) {
 	// func (driver QuarkOrUC) UpPart(pre UpPreResp, mineType string, partNumber int, bytes []byte, account *model.Account, md5Str, sha1Str string) (string, error) {
 	timeStr := time.Now().UTC().Format(http.TimeFormat)
 	data := base.Json{
@@ -250,7 +294,7 @@ x-oss-user-agent:aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit
 	//		return "finish", nil
 	//	}
 	//}
-	u := fmt.Sprintf("https://%s.%s/%s", pre.Data.Bucket, pre.Data.UploadUrl[7:], pre.Data.ObjKey)
+	u := d.uploadURL(pre)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, u, bytes)
 	if err != nil {
 		return "", err
@@ -264,22 +308,30 @@ x-oss-user-agent:aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit
 	q.Add("partNumber", strconv.Itoa(partNumber))
 	q.Add("uploadId", pre.Data.UploadId)
 	req.URL.RawQuery = q.Encode()
-	res, err := base.HttpClient.Do(req)
+	res, err := d.oss.Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer res.Body.Close()
 
 	if res.StatusCode != 200 {
+		if d.organization != nil {
+			if failure := errs.ResourceStatus(res.StatusCode, res.Header); failure != nil {
+				return "", failure
+			}
+			return "", fmt.Errorf("quark: part upload failed (HTTP %d)", res.StatusCode)
+		}
 		respBody, _ := io.ReadAll(res.Body)
 		return "", fmt.Errorf("up status: %d, error: %s", res.StatusCode, string(respBody))
 	}
 	return res.Header.Get("Etag"), nil
 }
 
-func (d *QuarkOrUC) upCommit(pre UpPreResp, md5s []string) error {
+func (d quarkAPI) upCommit(pre UpPreResp, md5s []string) error {
 	timeStr := time.Now().UTC().Format(http.TimeFormat)
-	log.Debugf("md5s: %+v", md5s)
+	if d.organization == nil {
+		log.Debugf("md5s: %+v", md5s)
+	}
 	bodyBuilder := strings.Builder{}
 	bodyBuilder.WriteString(`<?xml version="1.0" encoding="UTF-8"?>
 <CompleteMultipartUpload>
@@ -315,8 +367,10 @@ x-oss-user-agent:aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit
 			pre.Data.Bucket, pre.Data.ObjKey, pre.Data.UploadId),
 		"task_id": pre.Data.TaskId,
 	}
-	log.Debugf("xml: %s", body)
-	log.Debugf("auth data: %+v", data)
+	if d.organization == nil {
+		log.Debugf("xml: %s", body)
+		log.Debugf("auth data: %+v", data)
+	}
 	var resp UpAuthResp
 	_, err = d.request("/file/upload/auth", http.MethodPost, func(req *resty.Request) {
 		req.SetBody(data)
@@ -324,17 +378,20 @@ x-oss-user-agent:aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit
 	if err != nil {
 		return err
 	}
-	u := fmt.Sprintf("https://%s.%s/%s", pre.Data.Bucket, pre.Data.UploadUrl[7:], pre.Data.ObjKey)
-	res, err := base.RestyClient.R().
-		SetHeaders(map[string]string{
-			"Authorization":    resp.Data.AuthKey,
-			"Content-MD5":      contentMd5,
-			"Content-Type":     "application/xml",
-			"Referer":          "https://pan.quark.cn/",
-			"x-oss-callback":   callbackBase64,
-			"x-oss-date":       timeStr,
-			"x-oss-user-agent": "aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit",
-		}).
+	u := d.uploadURL(pre)
+	req := d.client.R()
+	if d.organization != nil {
+		req.SetContext(d.organization)
+	}
+	res, err := req.SetHeaders(map[string]string{
+		"Authorization":    resp.Data.AuthKey,
+		"Content-MD5":      contentMd5,
+		"Content-Type":     "application/xml",
+		"Referer":          "https://pan.quark.cn/",
+		"x-oss-callback":   callbackBase64,
+		"x-oss-date":       timeStr,
+		"x-oss-user-agent": "aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit",
+	}).
 		SetQueryParams(map[string]string{
 			"uploadId": pre.Data.UploadId,
 		}).SetBody(body).Post(u)
@@ -342,6 +399,12 @@ x-oss-user-agent:aliyun-sdk-js/6.6.1 Chrome 98.0.4758.80 on Windows 10 64-bit
 		return err
 	}
 	if res.StatusCode() != 200 {
+		if d.organization != nil {
+			if failure := errs.ResourceStatus(res.StatusCode(), res.Header()); failure != nil {
+				return failure
+			}
+			return fmt.Errorf("quark: upload commit failed (HTTP %d)", res.StatusCode())
+		}
 		return fmt.Errorf("up status: %d, error: %s", res.StatusCode(), res.String())
 	}
 	return nil

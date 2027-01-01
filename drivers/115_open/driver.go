@@ -311,33 +311,53 @@ func (d *Open115) Drop(ctx context.Context) error {
 }
 
 func (d *Open115) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([]model.Obj, error) {
+	return d.listFiles(ctx, dir, false)
+}
+
+func (d *Open115) ListForOrganization(ctx context.Context, dir model.Obj) ([]model.Obj, error) {
+	return d.listFiles(ctx, dir, true)
+}
+
+func (d *Open115) listFiles(ctx context.Context, dir model.Obj, organizing bool) ([]model.Obj, error) {
 	var res []model.Obj
 	pageSize := int64(d.PageSize)
 	offset := int64(0)
+	var total int64
 	for {
 		if err := d.WaitLimit(ctx); err != nil {
 			return nil, err
 		}
-		resp, err := d.client().GetFiles(ctx, &sdk.GetFilesReq{
-			CID:    dir.GetID(),
-			Limit:  pageSize,
-			Offset: offset,
-			ASC:    d.Addition.OrderDirection == "asc",
-			O:      d.Addition.OrderBy,
-			// Cur:     1,
+		req := &sdk.GetFilesReq{
+			CID:     dir.GetID(),
+			Limit:   pageSize,
+			Offset:  offset,
+			ASC:     d.Addition.OrderDirection == "asc",
+			O:       d.Addition.OrderBy,
 			ShowDir: true,
-		})
+		}
+		if organizing {
+			req.Cur = 1
+		}
+		resp, err := d.client().GetFiles(ctx, req)
 		if err != nil {
 			return nil, err
+		}
+		if offset == 0 {
+			total = resp.Count
+		}
+		// 服务端可能限制单页大小，按实际返回数翻页，拒绝把不完整列表当成无冲突。
+		if organizing && (resp.Data == nil || resp.Offset != offset || resp.Count != total ||
+			offset+int64(len(resp.Data)) > total) || (len(resp.Data) == 0 && offset < resp.Count) {
+			return nil, errors.New("invalid 115 file-list page")
 		}
 		res = append(res, utils.MustSliceConvert(resp.Data, func(src sdk.GetFilesResp_File) model.Obj {
 			obj := Obj(src)
 			return &obj
 		})...)
-		if len(res) >= int(resp.Count) {
+		offset += int64(len(resp.Data))
+		if offset >= resp.Count {
 			break
 		}
-		offset += pageSize
 	}
 	return res, nil
 }

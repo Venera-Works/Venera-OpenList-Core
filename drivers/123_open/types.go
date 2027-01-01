@@ -91,24 +91,23 @@ func (f File) GetName() string {
 	return f.FileName
 }
 
-func (f File) CreateTime() time.Time {
-	// 返回的时间没有时区信息，默认 UTC+8
-	loc := time.FixedZone("UTC+8", 8*60*60)
-	parsedTime, err := time.ParseInLocation("2006-01-02 15:04:05", f.CreateAt, loc)
-	if err != nil {
-		return time.Now()
+var fileTimeZone = time.FixedZone("UTC+8", 8*60*60)
+
+func parseFileTime(value string) time.Time {
+	// 无时区的时间按 UTC+8 解析，缺失或无效时不能用当前时间伪造版本。
+	if parsed, err := time.ParseInLocation(time.DateTime, value, fileTimeZone); err == nil {
+		return parsed
 	}
-	return parsedTime
+	parsed, _ := time.Parse(time.RFC3339, value)
+	return parsed
+}
+
+func (f File) CreateTime() time.Time {
+	return parseFileTime(f.CreateAt)
 }
 
 func (f File) ModTime() time.Time {
-	// 返回的时间没有时区信息，默认 UTC+8
-	loc := time.FixedZone("UTC+8", 8*60*60)
-	parsedTime, err := time.ParseInLocation("2006-01-02 15:04:05", f.UpdateAt, loc)
-	if err != nil {
-		return time.Now()
-	}
-	return parsedTime
+	return parseFileTime(f.UpdateAt)
 }
 
 func (f File) IsDir() bool {

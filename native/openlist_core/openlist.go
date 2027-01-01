@@ -56,10 +56,11 @@ type response struct {
 	Error *rpcError `json:"error,omitempty"`
 }
 type rpcError struct {
-	Code       string `json:"code"`
-	Message    string `json:"message"`
-	Revision   int64  `json:"auth_revision,omitempty"`
-	RetryAfter string `json:"retryAfter,omitempty"`
+	OrganizationPath string `json:"organizationPath,omitempty"`
+	Code             string `json:"code"`
+	Message          string `json:"message"`
+	Revision         int64  `json:"auth_revision,omitempty"`
+	RetryAfter       string `json:"retryAfter,omitempty"`
 }
 type fileArguments struct {
 	OrganizationProtocol int               `json:"organization_protocol"`
@@ -155,6 +156,8 @@ func errorResponse(err error) *rpcError {
 			code = "conflict"
 		case errors.Is(err, errOrganizationSourceChanged):
 			code = "source_changed"
+		case errors.Is(err, errOrganizationUnconfirmed):
+			code = "organization_unconfirmed"
 		case errors.Is(err, errs.ObjectNotFound) || errors.Is(err, errs.StorageNotFound) || errs.IsNotFoundError(err):
 			code = "not_found"
 		case errors.Is(err, errs.PermissionDenied):
@@ -170,6 +173,11 @@ func errorResponse(err error) *rpcError {
 	// Never forward provider-controlled text (including nested JSON,
 	// URLs, request headers or a local service-account file path).
 	result := &rpcError{Code: code, Message: strings.ReplaceAll(code, "_", " ")}
+	var pending *organizationPending
+	if errors.As(err, &pending) {
+		// 只带回本次请求的中间路径或内核分配的临时名，不透传驱动错误正文。
+		result.OrganizationPath = pending.location
+	}
 	if errors.Is(err, errs.PermissionDenied) {
 		result.Message = "permission denied"
 	}
@@ -787,7 +795,7 @@ func (c *core) fileOperation(method string, raw json.RawMessage) (data any, err 
 			if args.Refresh && !entry.IsDir() {
 				op.InvalidateEmbeddedLink(storage, path.Join(p, entry.GetName()))
 			}
-			result = append(result, fileData(storage, path.Join(p, entry.GetName()), entry))
+			result = append(result, fileData(storage, path.Join(p, entry.GetName()), entry, false))
 		}
 		return map[string]any{"entries": result}, nil
 	case "stat":
@@ -795,7 +803,7 @@ func (c *core) fileOperation(method string, raw json.RawMessage) (data any, err 
 		if err != nil {
 			return nil, err
 		}
-		return fileData(storage, p, entry), nil
+		return fileData(storage, p, entry, false), nil
 	case "link":
 		if args.Refresh {
 			op.InvalidateEmbeddedPath(storage, p)
@@ -814,7 +822,7 @@ func (c *core) fileOperation(method string, raw json.RawMessage) (data any, err 
 		return map[string]any{"content": string(data)}, nil
 	case "writeText":
 		return nil, writeRemote(ctx, storage, p, []byte(args.Content), nil)
-	case "moveForOrganization", "createOrganizationText":
+	case "listForOrganization", "mkdirForOrganization", "moveForOrganization", "createOrganizationText":
 		a.organizationMu.Lock()
 		defer a.organizationMu.Unlock()
 		return organizeFile(ctx, storage, method, args)
@@ -827,8 +835,12 @@ func (c *core) fileOperation(method string, raw json.RawMessage) (data any, err 
 	}
 }
 
-func fileData(storage driver.Driver, fullPath string, entry model.Obj) map[string]any {
+func fileData(storage driver.Driver, fullPath string, entry model.Obj, idListing bool) map[string]any {
 	data := map[string]any{"name": entry.GetName(), "path": remotePath(fullPath), "isDirectory": entry.IsDir(), "size": entry.GetSize(), "modifiedAt": entry.ModTime().UnixMilli(), "eTag": ""}
+	// 普通浏览可能筛选文件或解引用快捷方式，不能签发 ID 网盘的整理版本。
+	if !idListing && organizationDrivers[storage.Config().Name]["idDirectories"] {
+		return data
+	}
 	if version := organizationVersion(storage, model.UnwrapObjName(entry)); version != "" {
 		data["organizationVersion"] = version
 	}

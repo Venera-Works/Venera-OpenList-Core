@@ -22,6 +22,10 @@ var (
 	organizationDrivers          = map[string]map[string]bool{
 		"BaiduNetdisk": {"move": true, "create": true},
 		"Onedrive":     {"move": true, "create": true},
+		"115 Open":     {"move": true, "create": true, "idDirectories": true},
+		"123 Open":     {"move": true, "create": true, "idDirectories": true},
+		"Quark":        {"move": true, "create": true, "idDirectories": true},
+		"GoogleDrive":  {"move": true, "create": true, "idDirectories": true},
 	}
 )
 
@@ -39,6 +43,9 @@ func organizationVersion(storage driver.Driver, entry model.Obj) string {
 		return ""
 	}
 	var tag string
+	if organizationDrivers[storage.Config().Name]["idDirectories"] {
+		tag = entry.GetName() + ":" + entry.GetHash().String()
+	}
 	if storage.Config().Name == "Onedrive" {
 		obj, ok := entry.(*onedrive.Object)
 		if !ok || obj.ETag == "" || obj.ETag == "*" || strings.HasPrefix(obj.ETag, "W/") {
@@ -57,6 +64,12 @@ func organizationFilePath(p string) bool {
 }
 
 func organizeFile(ctx context.Context, storage driver.Driver, method string, args fileArguments) (any, error) {
+	if organizationDrivers[storage.Config().Name]["idDirectories"] {
+		return organizeByID(ctx, storage, method, args)
+	}
+	if method != "moveForOrganization" && method != "createOrganizationText" {
+		return nil, errOrganizationUnsupported
+	}
 	d, ok := storage.(organizationDriver)
 	if !ok || args.OrganizationProtocol != 1 || !organizationFilePath(args.Path) {
 		return nil, errOrganizationUnsupported

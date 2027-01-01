@@ -2,12 +2,16 @@ package openlistcore
 
 import (
 	"context"
+	"crypto/sha1"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 )
 
 type organizationFixture struct {
@@ -71,5 +75,201 @@ func TestOrganizationPathsAndExclusiveCreation(t *testing.T) {
 	args.Path = "/Series/metadata.json"
 	if _, err := organizeFile(context.Background(), d, "createOrganizationText", args); err != nil || d.created != "/books/Series/metadata.json {}" {
 		t.Fatalf("create: %v, wrote: %q", err, d.created)
+	}
+}
+
+// 模拟使用文件 ID、允许同名的网盘。各次列表返回独立快照，写回后应重新列目录。
+type idFixture struct {
+	driver.Driver
+	store                                               model.Storage
+	folders                                             map[string][]model.Object
+	ops                                                 []string
+	stopRename, suffix, duplicate, badDigest, noReceipt bool
+	occupyAfterRename                                   bool
+}
+
+func fixtureFile(id, name string, dir bool) model.Object {
+	return model.Object{ID: id, Name: name, IsFolder: dir, Modified: time.Unix(900, 0), Size: 11}
+}
+func newIDFixture() *idFixture {
+	return &idFixture{store: model.Storage{MountPath: "/org-test"}, folders: map[string][]model.Object{
+		"0":   {fixtureFile("100", "图书", true)},
+		"100": {fixtureFile("200", "子目录", true), fixtureFile("1", "A.cbz", false)},
+		"200": {},
+	}}
+}
+func (d *idFixture) Config() driver.Config      { return driver.Config{Name: "115 Open"} }
+func (d *idFixture) GetStorage() *model.Storage { return &d.store }
+func (d *idFixture) GetRootId() string          { return "0" }
+func (d *idFixture) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([]model.Obj, error) {
+	if !args.Refresh || !dir.IsDir() {
+		return nil, errors.New("invalid list")
+	}
+	var entries []model.Obj
+	for _, obj := range d.folders[dir.GetID()] {
+		entries = append(entries, &obj)
+	}
+	return entries, ctx.Err()
+}
+func (d *idFixture) change(file model.Obj, folder, name string) error {
+	for key, entries := range d.folders {
+		for i, entry := range entries {
+			if entry.ID != file.GetID() {
+				continue
+			}
+			if folder == "" {
+				folder = key
+			}
+			if name != "" {
+				entry.Name = name
+			}
+			if d.suffix {
+				entry.Name += "(1)"
+			}
+			entry.Modified = entry.Modified.Add(time.Minute)
+			d.folders[key] = append(entries[:i], entries[i+1:]...)
+			d.folders[folder] = append(d.folders[folder], entry)
+			if d.duplicate {
+				entry.ID = "different"
+				d.folders[folder] = append(d.folders[folder], entry)
+			}
+			return nil
+		}
+	}
+	return errors.New("missing ID")
+}
+func (d *idFixture) MoveOrganizationFile(_ context.Context, file, parent model.Obj) error {
+	d.ops = append(d.ops, "move:"+parent.GetID())
+	return d.change(file, parent.GetID(), "")
+}
+func (d *idFixture) RenameOrganizationFile(_ context.Context, file model.Obj, name string) error {
+	d.ops = append(d.ops, "rename:"+name)
+	if d.stopRename {
+		return errors.New("unconfirmed")
+	}
+	if d.occupyAfterRename {
+		d.folders["200"] = append(d.folders["200"], fixtureFile("new", name, false))
+	}
+	return d.change(file, "", name)
+}
+func (d *idFixture) MakeDir(_ context.Context, dir model.Obj, name string) error {
+	d.ops = append(d.ops, "mkdir:"+dir.GetID())
+	d.folders[dir.GetID()] = append(d.folders[dir.GetID()], fixtureFile("333", name, true))
+	return nil
+}
+func (d *idFixture) CreateOrganizationMetadata(_ context.Context, parent model.Obj, name string, content []byte) (string, error) {
+	d.ops = append(d.ops, "upload:"+name)
+	file := fixtureFile("77", name, false)
+	file.Size = int64(len(content))
+	if d.badDigest {
+		content = []byte("different")
+	}
+	file.HashInfo = utils.NewHashInfo(utils.SHA1, fmt.Sprintf("%x", sha1.Sum(content)))
+	d.folders[parent.GetID()] = append(d.folders[parent.GetID()], file)
+	if d.noReceipt {
+		return "", nil
+	}
+	return file.ID, nil
+}
+func (d *idFixture) moveArgs() fileArguments {
+	return fileArguments{OrganizationProtocol: 1, Path: "/图书/A.cbz", Destination: "/图书/子目录/B.cbz", SourceVersion: organizationVersion(d, &d.folders["100"][1])}
+}
+func TestOrganizationIDDirectoriesAndTwoStepMove(t *testing.T) {
+	for _, renameFirst := range []bool{false, true} {
+		d := newIDFixture()
+		if renameFirst {
+			d.folders["200"] = []model.Object{fixtureFile("3", "A.cbz", false)}
+		}
+		args := d.moveArgs()
+		result, err := organizeFile(t.Context(), d, "listForOrganization", fileArguments{OrganizationProtocol: 1, Path: "/图书/"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		file := result.(map[string]any)["entries"].([]map[string]any)[1]
+		if file["path"] != args.Path || file["organizationVersion"] != args.SourceVersion {
+			t.Fatal(file)
+		}
+		_, err = organizeFile(t.Context(), d, "moveForOrganization", args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := "move:200,rename:B.cbz"
+		if renameFirst {
+			want = "rename:B.cbz,move:200"
+		}
+		if strings.Join(d.ops, ",") != want || len(d.folders["100"]) != 1 {
+			t.Fatal(d.ops)
+		}
+	}
+	d := newIDFixture()
+	_, err := organizeFile(t.Context(), d, "mkdirForOrganization", fileArguments{OrganizationProtocol: 1, Path: "/图书/新建"})
+	if err != nil || strings.Join(d.ops, ",") != "mkdir:100" {
+		t.Fatal(err, d.ops)
+	}
+}
+func TestOrganizationIDRejectsAmbiguousPathsAndStaleVersion(t *testing.T) {
+	for _, change := range []func(*idFixture){
+		func(d *idFixture) { d.folders["0"] = append(d.folders["0"], fixtureFile("300", "图书", true)) },
+		func(d *idFixture) { d.folders["100"][1].ID = "stale" },
+		func(d *idFixture) { d.folders["100"][1].Modified = time.Unix(1000, 0) },
+		func(d *idFixture) { d.folders["200"] = []model.Object{fixtureFile("7", "b.cbz", false)} },
+		func(d *idFixture) {
+			d.folders["200"] = []model.Object{fixtureFile("3", "A.cbz", false)}
+			d.folders["100"] = append(d.folders["100"], fixtureFile("4", "B.cbz", false))
+		},
+	} {
+		d := newIDFixture()
+		args := d.moveArgs()
+		change(d)
+		if _, err := organizeFile(t.Context(), d, "moveForOrganization", args); err == nil || len(d.ops) != 0 {
+			t.Fatal(err, d.ops)
+		}
+	}
+}
+func TestOrganizationIDRejectsUnconfirmedAndReportsIntermediate(t *testing.T) {
+	race := newIDFixture()
+	race.folders["200"] = []model.Object{fixtureFile("3", "A.cbz", false)}
+	race.occupyAfterRename = true
+	_, err := organizeFile(t.Context(), race, "moveForOrganization", race.moveArgs())
+	if !errors.Is(err, errOrganizationConflict) || len(race.ops) != 1 || errorResponse(err).OrganizationPath != "/图书/B.cbz" {
+		t.Fatalf("目标被占用后仍进行了移动: %v, %v", race.ops, err)
+	}
+	for _, option := range []string{"duplicate", "suffix", "interrupted"} {
+		d := newIDFixture()
+		d.duplicate = option == "duplicate"
+		d.suffix = option == "suffix"
+		d.stopRename = option == "interrupted"
+		_, err := organizeFile(t.Context(), d, "moveForOrganization", d.moveArgs())
+		if err == nil || errorResponse(err).OrganizationPath != "/图书/子目录/A.cbz" {
+			t.Fatalf("%s: %v", option, err)
+		}
+		if option != "interrupted" && len(d.ops) != 1 {
+			t.Fatalf("continued after ambiguous receipt: %v", d.ops)
+		}
+	}
+}
+func TestOrganizationIDStagedMetadataChecksDigestAndOccupancy(t *testing.T) {
+	for _, bad := range []bool{false, true} {
+		d := newIDFixture()
+		d.noReceipt = true
+		d.badDigest = bad
+		args := fileArguments{OrganizationProtocol: 1, Path: "/图书/metadata.json", Content: "{}"}
+		_, err := organizeFile(t.Context(), d, "createOrganizationText", args)
+		if !strings.HasPrefix(d.ops[0], "upload:venera-organize-") {
+			t.Fatal(d.ops)
+		}
+		if bad {
+			if !errors.Is(err, errOrganizationUnconfirmed) || len(d.ops) != 1 {
+				t.Fatal(err, d.ops)
+			}
+			continue
+		}
+		if err != nil || len(d.ops) != 2 || d.ops[1] != "rename:metadata.json" {
+			t.Fatal(err, d.ops)
+		}
+		_, err = organizeFile(t.Context(), d, "createOrganizationText", args)
+		if !errors.Is(err, errOrganizationConflict) || len(d.ops) != 2 {
+			t.Fatal(err, d.ops)
+		}
 	}
 }

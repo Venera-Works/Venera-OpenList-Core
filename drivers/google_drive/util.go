@@ -164,10 +164,19 @@ func (d *GoogleDrive) exchange() (base.Renewal, error) {
 }
 
 func (d *GoogleDrive) request(url, method string, callback base.ReqCallback, resp any) ([]byte, error) {
+	return d.requestWithClient(url, method, callback, resp, nil)
+}
+
+func (d *GoogleDrive) requestWithClient(url, method string, callback base.ReqCallback, resp any, client *resty.Client) ([]byte, error) {
 	for attempt := 0; ; attempt++ {
 		token, gen := d.auth.Token(&d.AccessToken)
-		req := base.APIRequest(method).SetHeader("Authorization", "Bearer "+token)
-		req.SetQueryParam("includeItemsFromAllDrives", "true")
+		var req *resty.Request
+		if client == nil {
+			req = base.APIRequest(method).SetQueryParam("includeItemsFromAllDrives", "true")
+		} else {
+			req = client.R()
+		}
+		req.SetHeader("Authorization", "Bearer "+token)
 		req.SetQueryParam("supportsAllDrives", "true")
 		if callback != nil {
 			callback(req)
@@ -200,7 +209,7 @@ func (d *GoogleDrive) request(url, method string, callback base.ReqCallback, res
 			}
 			continue
 		}
-		if res.IsError() || e.Error.Code != 0 {
+		if res.IsError() || e.Error.Code != 0 || (client != nil && !res.IsSuccess()) {
 			return nil, fmt.Errorf("google drive status code: %d", res.StatusCode())
 		}
 		return res.Body(), nil

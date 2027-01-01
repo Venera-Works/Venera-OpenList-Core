@@ -160,16 +160,17 @@ func (d *QuarkOrUC) Put(ctx context.Context, dstDir model.Obj, stream model.File
 		}
 	}
 	// pre
-	pre, err := d.upPre(stream, dstDir.GetID())
+	api := d.api()
+	pre, err := api.upPre(stream.GetName(), stream.GetMimetype(), stream.GetSize(), dstDir.GetID())
 	if err != nil {
 		return err
 	}
 	// hash
-	finish, err := d.upHash(md5Str, sha1Str, pre.Data.TaskId)
+	hashResult, err := api.upHash(md5Str, sha1Str, pre.Data.TaskId)
 	if err != nil {
 		return err
 	}
-	if finish {
+	if hashResult.Data.Finish {
 		up(100)
 		return nil
 	}
@@ -194,7 +195,7 @@ func (d *QuarkOrUC) Put(ctx context.Context, dstDir model.Obj, stream model.File
 		}
 		err = retry.Do(func() error {
 			rd.Seek(0, io.SeekStart)
-			m, err := d.upPart(ctx, pre, stream.GetMimetype(), partIndex+1, driver.NewLimitedUploadStream(ctx, rd))
+			m, err := api.upPart(ctx, pre, stream.GetMimetype(), partIndex+1, driver.NewLimitedUploadStream(ctx, rd))
 			if err != nil {
 				return err
 			}
@@ -216,7 +217,7 @@ func (d *QuarkOrUC) Put(ctx context.Context, dstDir model.Obj, stream model.File
 		up(95 * float64(offset+size) / float64(total))
 	}
 	up(97)
-	err = d.upCommit(pre, md5s)
+	err = api.upCommit(pre, md5s)
 	if err != nil {
 		return err
 	}
