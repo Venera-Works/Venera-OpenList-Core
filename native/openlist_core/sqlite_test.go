@@ -1,6 +1,7 @@
 package openlistcore
 
 import (
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -279,6 +280,100 @@ func TestPendingRotationRecoversAndSurvivesRestart(t *testing.T) {
 type grantProbe func(*http.Request) (*http.Response, error)
 
 func (f grantProbe) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func Test115RefreshAcrossRestarts(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		truncated bool
+	}{
+		{"重启后轮换并复用新令牌", false},
+		{"响应截断后重启不重放", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			c := &core{}
+			t.Cleanup(func() { _ = c.close() })
+			var exchanges, oldReads, freshReads int
+			probe := grantProbe(func(r *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Type", "application/json")
+				switch r.URL.Path {
+				case "/open/user/info":
+					switch r.Header.Get("Authorization") {
+					case "Bearer old":
+						oldReads++
+						if oldReads > 1 {
+							fmt.Fprint(rec, `{"state":false,"code":99}`)
+							return rec.Result(), nil
+						}
+					case "Bearer fresh":
+						freshReads++
+					default:
+						t.Fatal("挂载使用了未知的访问令牌")
+					}
+					fmt.Fprint(rec, `{"state":true,"data":{"user_id":1}}`)
+				case "/open/refreshToken":
+					exchanges++
+					if r.PostFormValue("refresh_token") != "first" {
+						t.Fatal("刷新时没有使用已保存的令牌")
+					}
+					rec.Header().Set("Content-Encoding", "gzip")
+					w := gzip.NewWriter(rec)
+					fmt.Fprint(w, `{"state":1,"code":0,"data":{"access_token":"fresh","refresh_token":"next"}}`)
+					if err := w.Close(); err != nil {
+						t.Fatal(err)
+					}
+					if tc.truncated {
+						rec.Body.Truncate(rec.Body.Len() - 1)
+					}
+				default:
+					t.Fatalf("意外请求 %s", r.URL.Path)
+				}
+				return rec.Result(), nil
+			})
+			open := func() {
+				t.Helper()
+				if _, err := c.initialize(dir, ""); err != nil {
+					t.Fatal(err)
+				}
+				base.HttpClient.Transport = probe
+			}
+			open()
+			raw := json.RawMessage(`{"access_token":"old","refresh_token":"first","auth_version":"v1"}`)
+			if _, err := c.saveAccount("115", "115 Open", "115", raw); err != nil {
+				t.Fatal(err)
+			}
+			// 首次重启时访问令牌过期，第二次重启只能依据 SQLite 中的刷新结果挂载。
+			for restart := 1; restart <= 2; restart++ {
+				if err := c.close(); err != nil {
+					t.Fatal(err)
+				}
+				open()
+				_, err := c.storage("115")
+				if tc.truncated && !errors.Is(err, errs.RefreshUncertain) || !tc.truncated && err != nil {
+					t.Fatalf("第 %d 次重启挂载结果异常 %v", restart, err)
+				}
+			}
+			data, err := c.accounts()
+			if err != nil {
+				t.Fatal(err)
+			}
+			row := data.(map[string]any)["accounts"].([]map[string]any)[0]
+			grant := row["addition"].(map[string]any)
+			if exchanges != 1 || oldReads != 2 || row["persisted"] != true || row["auth_unconfirmed"] != tc.truncated {
+				t.Fatalf("重启后授权状态异常，刷新 %d 次，旧令牌读取 %d 次", exchanges, oldReads)
+			}
+			if tc.truncated {
+				if freshReads != 0 || row["refresh_error_code"] != "auth_refresh_uncertain" || grant["refresh_token"] != "first" {
+					t.Fatal("未确认的授权被采纳或错误分类丢失")
+				}
+			} else if freshReads != 2 || row["auth_state"] != "ready" || row["auth_revision"] != int64(2) ||
+				grant["access_token"] != "fresh" || grant["refresh_token"] != "next" {
+				t.Fatal("轮换后的令牌未正确保存或重启后没有复用")
+			}
+		})
+	}
+}
 
 func TestSingleUseIntentBeforeNetwork(t *testing.T) {
 	for _, tc := range []struct {

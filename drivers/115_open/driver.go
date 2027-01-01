@@ -2,6 +2,9 @@ package _115_open
 
 import (
 	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"encoding/json"
 	"errors"
@@ -84,6 +87,42 @@ type grantTransport struct {
 	transport  http.RoundTripper
 }
 
+// 刷新响应在 Resty 解压前被截获。原文和解压结果都要完整读取，不能把截断的前缀当作令牌。
+func readRefreshBody(res *http.Response) ([]byte, error) {
+	const limit = 1 << 20
+	body, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
+	if err != nil || len(body) > limit {
+		return nil, errs.RefreshUncertain
+	}
+	src := bytes.NewReader(body)
+	var decoder io.ReadCloser
+	encoding := strings.Join(res.Header.Values("Content-Encoding"), ",")
+	switch strings.ToLower(strings.TrimSpace(encoding)) {
+	case "", "identity":
+		return body, nil
+	case "gzip":
+		decoder, err = gzip.NewReader(src)
+	case "deflate":
+		decoder, err = zlib.NewReader(src)
+		if errors.Is(err, zlib.ErrHeader) {
+			// 兼容未带 zlib 头的原始 DEFLATE 流。
+			src.Reset(body)
+			decoder, err = flate.NewReader(src), nil
+		}
+	default:
+		return nil, errs.RefreshUncertain
+	}
+	if err != nil {
+		return nil, errs.RefreshUncertain
+	}
+	defer decoder.Close()
+	body, err = io.ReadAll(io.LimitReader(decoder, limit+1))
+	if err != nil || len(body) > limit || src.Len() != 0 {
+		return nil, errs.RefreshUncertain
+	}
+	return body, nil
+}
+
 func (t *grantTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.URL.Scheme+"://"+req.URL.Host+req.URL.Path != sdk.ApiRefreshToken {
 		res, err := t.transport.RoundTrip(req)
@@ -128,8 +167,10 @@ func (t *grantTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 		if err := op.BeginExchange(req.Context(), d); err != nil {
 			return nil, err
 		}
+		refreshReq := req.Clone(req.Context())
+		refreshReq.Header.Set("Accept-Encoding", "identity")
 		sent = true
-		res, err := t.transport.RoundTrip(req)
+		res, err := t.transport.RoundTrip(refreshReq)
 		if err != nil {
 			var limit *errs.RateLimitError
 			if errors.As(err, &limit) {
@@ -138,26 +179,32 @@ func (t *grantTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 			return nil, base.ExchangeError(err)
 		}
 		defer res.Body.Close()
-		body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+		if res.StatusCode == http.StatusTooManyRequests {
+			return nil, errs.RateLimited(res.Header)
+		}
+		body, err := readRefreshBody(res)
 		if err != nil {
+			return nil, err
+		}
+		if !bytes.HasPrefix(bytes.TrimSpace(body), []byte("{")) {
 			return nil, errs.RefreshUncertain
 		}
 		if err = base.TokenError(res.StatusCode, res.Header, body); err != nil {
 			if errors.Is(err, errs.AuthService) && (res.StatusCode >= 500 || !json.Valid(body)) {
-				return nil, &errs.UnconfirmedRenewal{}
+				return nil, errs.RefreshUncertain
 			}
 			return nil, err
 		}
 		var reply sdk.AuthResp[sdk.RefreshTokenResp]
 		if json.Unmarshal(body, &reply) != nil {
-			return nil, &errs.UnconfirmedRenewal{}
+			return nil, errs.RefreshUncertain
 		}
 		if reply.Code != 0 || reply.Errno != 0 {
 			return nil, errs.AuthService
 		}
 		apply, err := d.applyTokens(reply.Data)
 		if err != nil {
-			return nil, &errs.UnconfirmedRenewal{}
+			return nil, errs.RefreshUncertain
 		}
 		return apply, nil
 	})

@@ -1,6 +1,10 @@
 package _115_open
 
 import (
+	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"encoding/json"
 	"errors"
@@ -221,6 +225,85 @@ func TestInitUsesEmbeddedClientBeforeRequests(t *testing.T) {
 			}
 			if !reflect.DeepEqual(paths, tc.wantPaths) {
 				t.Errorf("request paths = %v, want %v", paths, tc.wantPaths)
+			}
+		})
+	}
+}
+
+func TestRefreshContentEncoding(t *testing.T) {
+	const pair = `{"state":1,"code":0,"data":{"access_token":"fresh","refresh_token":"next"}}`
+	pack := func(format, payload string) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		var w io.WriteCloser
+		switch format {
+		case "gzip":
+			w = gzip.NewWriter(&buf)
+		case "zlib":
+			w = zlib.NewWriter(&buf)
+		case "raw":
+			var err error
+			if w, err = flate.NewWriter(&buf, flate.DefaultCompression); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := io.WriteString(w, payload); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	compressed := pack("gzip", pair)
+	for _, tc := range []struct {
+		name, encoding string
+		body           []byte
+		wantErr        error
+	}{
+		{"gzip", "gzip", compressed, nil},
+		{"zlib", "deflate", pack("zlib", pair), nil},
+		{"裸 deflate", "deflate", pack("raw", pair), nil},
+		{"压缩的业务拒绝", "gzip", pack("gzip", `{"code":40140114}`), errs.AuthService},
+		{"缺少校验尾部", "gzip", compressed[:len(compressed)-1], errs.RefreshUncertain},
+		{"未知编码", "br", []byte(pair), errs.RefreshUncertain},
+		{"解压后超限", "gzip", pack("gzip", pair+strings.Repeat(" ", 1<<20)), errs.RefreshUncertain},
+		{"原文超限", "identity", []byte(pair + strings.Repeat(" ", 1<<20)), errs.RefreshUncertain},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newTestDriver(t, "expired", "single-use")
+			prev, client := conf.Embedded, base.HttpClient
+			conf.Embedded = true
+			t.Cleanup(func() { conf.Embedded, base.HttpClient = prev, client })
+			exchanges := 0
+			base.HttpClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				exchanges++
+				if r.URL.String() != sdk.ApiRefreshToken || r.Header.Get("Accept-Encoding") != "identity" {
+					t.Errorf("刷新请求不符合预期，路径 %s，编码 %q", r.URL.Path, r.Header.Get("Accept-Encoding"))
+				}
+				// 即使网关忽略 identity，也只能消费一次刷新令牌。
+				rec := httptest.NewRecorder()
+				rec.Header().Set("Content-Encoding", tc.encoding)
+				rec.Header().Set("Content-Type", "application/json")
+				rec.Write(tc.body)
+				return rec.Result(), nil
+			})}
+			_, err := d.client().RefreshToken(context.Background())
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("刷新结果 %v，期望 %v", err, tc.wantErr)
+			}
+			if tc.wantErr == errs.RefreshUncertain {
+				if _, err := d.client().RefreshToken(context.Background()); !errors.Is(err, errs.RefreshUncertain) {
+					t.Fatalf("未确认的刷新被重新提交，错误 %v", err)
+				}
+			}
+			stored := persistedAddition(t, d.ID)
+			access, refresh := "fresh", "next"
+			if tc.wantErr != nil {
+				access, refresh = "expired", "single-use"
+			}
+			if exchanges != 1 || stored.AccessToken != access || stored.RefreshToken != refresh {
+				t.Fatalf("刷新次数或持久化令牌异常，实际请求 %d 次", exchanges)
 			}
 		})
 	}
