@@ -25,6 +25,7 @@ type RespErr struct {
 
 type File struct {
 	Id             string               `json:"id"`
+	ETag           string               `json:"eTag"`
 	Name           string               `json:"name"`
 	Size           int64                `json:"size"`
 	FileSystemInfo *FileSystemInfoFacet `json:"fileSystemInfo"`
@@ -45,6 +46,7 @@ type File struct {
 type Object struct {
 	model.ObjThumb
 	ParentID string
+	ETag     string `json:"-"`
 }
 
 func fileToObj(f File, parentID string) *Object {
@@ -65,6 +67,7 @@ func fileToObj(f File, parentID string) *Object {
 			//Url:       model.Url{Url: f.Url},
 		},
 		ParentID: parentID,
+		ETag:     f.ETag,
 	}
 }
 

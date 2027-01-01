@@ -62,14 +62,17 @@ type rpcError struct {
 	RetryAfter string `json:"retryAfter,omitempty"`
 }
 type fileArguments struct {
-	DeferRefresh bool              `json:"defer_baidu_refresh"`
-	AccountID    string            `json:"accountId"`
-	Path         string            `json:"path"`
-	Headers      map[string]string `json:"headers"`
-	Content      string            `json:"content"`
-	LocalPath    string            `json:"localPath"`
-	TaskID       string            `json:"taskId"`
-	Refresh      bool              `json:"refresh"`
+	OrganizationProtocol int               `json:"organization_protocol"`
+	SourceVersion        string            `json:"sourceVersion"`
+	Destination          string            `json:"destination"`
+	DeferRefresh         bool              `json:"defer_baidu_refresh"`
+	AccountID            string            `json:"accountId"`
+	Path                 string            `json:"path"`
+	Headers              map[string]string `json:"headers"`
+	Content              string            `json:"content"`
+	LocalPath            string            `json:"localPath"`
+	TaskID               string            `json:"taskId"`
+	Refresh              bool              `json:"refresh"`
 }
 type taskState struct {
 	owner         *core
@@ -146,6 +149,12 @@ func errorResponse(err error) *rpcError {
 	code := errs.AuthCode(err)
 	if code == "" {
 		switch {
+		case errors.Is(err, errOrganizationUnsupported):
+			code = "unsupported"
+		case errors.Is(err, errOrganizationConflict):
+			code = "conflict"
+		case errors.Is(err, errOrganizationSourceChanged):
+			code = "source_changed"
 		case errors.Is(err, errs.ObjectNotFound) || errors.Is(err, errs.StorageNotFound) || errs.IsNotFoundError(err):
 			code = "not_found"
 		case errors.Is(err, errs.PermissionDenied):
@@ -264,7 +273,7 @@ func (c *core) initialize(dataDir, proxy string) (any, error) {
 	if c.initialized {
 		if c.dataDir == dataDir {
 			openlistnet.SetEmbeddedProxy(proxy)
-			return map[string]any{"auth_protocol": 1, "ready": true}, nil
+			return initializedData(), nil
 		}
 		return nil, fmt.Errorf("OpenList core is already initialized for another data directory")
 	}
@@ -297,7 +306,15 @@ func (c *core) initialize(dataDir, proxy string) (any, error) {
 	base.InitClient()
 	// 账号驱动可能要联网刷新授权，由实际使用该账号的请求负责挂载。
 	c.dataDir, c.initialized = dataDir, true
-	return map[string]any{"auth_protocol": 1, "ready": true, "drivers": []string{"BaiduNetdisk", "Quark", "115 Open", "123 Open", "Onedrive", "GoogleDrive"}}, nil
+	return initializedData(), nil
+}
+
+func initializedData() map[string]any {
+	return map[string]any{
+		"auth_protocol": 1, "ready": true,
+		"drivers":               []string{"BaiduNetdisk", "Quark", "115 Open", "123 Open", "Onedrive", "GoogleDrive"},
+		"organization_protocol": 1, "organization_drivers": organizationDrivers,
+	}
 }
 
 func (c *core) close() error {
@@ -770,7 +787,7 @@ func (c *core) fileOperation(method string, raw json.RawMessage) (data any, err 
 			if args.Refresh && !entry.IsDir() {
 				op.InvalidateEmbeddedLink(storage, path.Join(p, entry.GetName()))
 			}
-			result = append(result, fileData(path.Join(p, entry.GetName()), entry))
+			result = append(result, fileData(storage, path.Join(p, entry.GetName()), entry))
 		}
 		return map[string]any{"entries": result}, nil
 	case "stat":
@@ -778,7 +795,7 @@ func (c *core) fileOperation(method string, raw json.RawMessage) (data any, err 
 		if err != nil {
 			return nil, err
 		}
-		return fileData(p, entry), nil
+		return fileData(storage, p, entry), nil
 	case "link":
 		if args.Refresh {
 			op.InvalidateEmbeddedPath(storage, p)
@@ -797,6 +814,10 @@ func (c *core) fileOperation(method string, raw json.RawMessage) (data any, err 
 		return map[string]any{"content": string(data)}, nil
 	case "writeText":
 		return nil, writeRemote(ctx, storage, p, []byte(args.Content), nil)
+	case "moveForOrganization", "createOrganizationText":
+		a.organizationMu.Lock()
+		defer a.organizationMu.Unlock()
+		return organizeFile(ctx, storage, method, args)
 	case "mkdir":
 		return nil, op.MakeDir(ctx, storage, p)
 	case "delete":
@@ -806,8 +827,12 @@ func (c *core) fileOperation(method string, raw json.RawMessage) (data any, err 
 	}
 }
 
-func fileData(fullPath string, entry model.Obj) map[string]any {
-	return map[string]any{"name": entry.GetName(), "path": remotePath(fullPath), "isDirectory": entry.IsDir(), "size": entry.GetSize(), "modifiedAt": entry.ModTime().UnixMilli(), "eTag": ""}
+func fileData(storage driver.Driver, fullPath string, entry model.Obj) map[string]any {
+	data := map[string]any{"name": entry.GetName(), "path": remotePath(fullPath), "isDirectory": entry.IsDir(), "size": entry.GetSize(), "modifiedAt": entry.ModTime().UnixMilli(), "eTag": ""}
+	if version := organizationVersion(storage, model.UnwrapObjName(entry)); version != "" {
+		data["organizationVersion"] = version
+	}
+	return data
 }
 func flatHeaders(headers http.Header) map[string]string {
 	result := make(map[string]string, len(headers))

@@ -40,6 +40,7 @@ type account struct {
 	// Admission protects mount/rebind and registering users. Neither a
 	// running operation nor its completion ever acquires admission.
 	admission         sync.Mutex
+	organizationMu    sync.Mutex
 	frozen            bool
 	exchanging        bool
 	committedRevision int64
